@@ -237,6 +237,83 @@ async def delete_letter(letter_id: str, user=Depends(current_user)):
     return {"ok": True}
 
 
+# ---------- Image storage (Cloudinary, with a database fallback) ----------
+import hashlib
+import logging
+import time
+from urllib.parse import urlparse
+
+
+def cloud_conf():
+    """(cloud, key, secret) from CLOUDINARY_* variables or CLOUDINARY_URL, or None when not set up."""
+    cloud, key, secret = (os.getenv("CLOUDINARY_CLOUD_NAME"), os.getenv("CLOUDINARY_API_KEY"),
+                          os.getenv("CLOUDINARY_API_SECRET"))
+    url = os.getenv("CLOUDINARY_URL")
+    if url and not (cloud and key and secret):
+        u = urlparse(url)
+        cloud, key, secret = u.hostname, u.username, u.password
+    return (cloud, key, secret) if cloud and key and secret else None
+
+
+def cloud_sign(params: dict, secret: str) -> str:
+    base = "&".join(f"{k}={params[k]}" for k in sorted(params) if params[k] not in (None, ""))
+    return hashlib.sha1((base + secret).encode()).hexdigest()
+
+
+def is_our_url(v: str) -> bool:
+    c = cloud_conf()
+    return bool(c) and v.startswith(f"https://res.cloudinary.com/{c[0]}/image/")
+
+
+async def cloud_post(path: str, data: dict):
+    import httpx
+    c = cloud_conf()
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(f"https://api.cloudinary.com/v1_1/{c[0]}/{path}", data=data)
+    r.raise_for_status()
+    return r.json()
+
+
+async def store_image(value, public_id: str):
+    """Returns what to keep in the database. A data URL is uploaded and replaced by its https link.
+    Our own links pass through unchanged. Without Cloudinary the data URL is kept as it is."""
+    if not value or value.startswith("https://") or not cloud_conf():
+        return value
+    c = cloud_conf()
+    params = {"public_id": public_id, "overwrite": "true", "invalidate": "true", "timestamp": int(time.time())}
+    try:
+        res = await cloud_post("image/upload", {**params, "file": value, "api_key": c[1],
+                                                 "signature": cloud_sign(params, c[2])})
+        return res["secure_url"]
+    except Exception:
+        logging.getLogger("officials").exception("Cloudinary upload failed")
+        raise HTTPException(502, "Could not save the photo. Please try again.")
+
+
+async def drop_images(public_ids=(), prefix=None):
+    """Best effort. A failure here never blocks the person."""
+    c = cloud_conf()
+    if not c:
+        return
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=20, auth=(c[1], c[2])) as client:
+            for pid in public_ids:
+                params = {"public_id": pid, "invalidate": "true", "timestamp": int(time.time())}
+                await client.post(f"https://api.cloudinary.com/v1_1/{c[0]}/image/destroy",
+                                  data={**params, "api_key": c[1], "signature": cloud_sign(params, c[2])})
+            if prefix:
+                await client.delete(f"https://api.cloudinary.com/v1_1/{c[0]}/resources/image/upload",
+                                    params={"prefix": prefix})
+    except Exception:
+        logging.getLogger("officials").warning("Cloudinary cleanup failed", exc_info=True)
+
+
+def thumb(url: str, size: int = 120) -> str:
+    """A small square version for lists, so the feed stays light."""
+    return url.replace("/image/upload/", f"/image/upload/w_{size},h_{size},c_fill,f_auto,q_auto/", 1)
+
+
 # ---------- Profile photo ----------
 class Photo(BaseModel):
     data: str = Field(max_length=250_000)
@@ -246,13 +323,16 @@ class Photo(BaseModel):
 async def save_photo(data: Photo, user=Depends(current_user)):
     if not data.data.startswith("data:image/jpeg;base64,"):
         raise HTTPException(422, "Use a JPEG photo")
-    await db.users.update_one({"_id": user["_id"]}, {"$set": {"photo": data.data}})
-    return {"ok": True}
+    stored = await store_image(data.data, f"officials/u/{user['_id']}")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"photo": stored}})
+    return {"ok": True, "photo": stored}
 
 
 @app.delete("/me/photo")
 async def remove_photo(user=Depends(current_user)):
     await db.users.update_one({"_id": user["_id"]}, {"$unset": {"photo": ""}})
+    if str(user.get("photo", "")).startswith("https://"):
+        await drop_images([f"officials/u/{user['_id']}"])
     return {"ok": True}
 
 
@@ -265,7 +345,7 @@ HANDLE = r"^[A-Za-z0-9._]{0,40}$"
 
 
 def jpeg_only(v):
-    if v and not v.startswith(JPEG):
+    if v and not (v.startswith(JPEG) or is_our_url(v)):
         raise ValueError("Use JPEG photos")
     return v
 
@@ -358,6 +438,10 @@ async def my_businesses(user=Depends(current_user)):
 async def update_business(slug: str, data: BusinessIn, user=Depends(current_user)):
     fields = data.model_dump(mode="json", exclude={"lat", "lng"})
     ops = {"$set": fields}
+    fields["logo"] = await store_image(fields.get("logo"), f"officials/b/{slug}/logo")
+    for it in fields["items"]:
+        if it.get("photo") and not it["photo"].startswith("https://"):
+            it["photo"] = await store_image(it["photo"], f"officials/b/{slug}/i{hashlib.sha1(it['photo'].encode()).hexdigest()[:16]}")
     if data.lat is not None and data.lng is not None:
         fields["location"] = {"type": "Point", "coordinates": [data.lng, data.lat]}
     else:
@@ -373,6 +457,7 @@ async def delete_business(slug: str, user=Depends(current_user)):
     result = await db.businesses.delete_one({"slug": slug, "owner": user["_id"]})
     if not result.deleted_count:
         raise HTTPException(404, "Page not found")
+    await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
 
 
@@ -1239,6 +1324,7 @@ async def remove_device(data: DeviceRemove, user=Depends(current_user)):
 import hashlib
 
 from fastapi import Response
+from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPBearer as _OptionalBearer
 
 _optional_bearer = _OptionalBearer(auto_error=False)
@@ -1314,7 +1400,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                             words_in(hay, words), dist, radius_km)
             items.append(feed_item("business", d["slug"], f"b:{d['owner']}", d["name"], d.get("category", ""),
                                    d.get("description", ""), place,
-                                   f"/img/b/{d['slug']}" if d.get("logo") else None,
+                                   feed_image(d.get("logo"), f"/img/b/{d['slug']}"),
                                    d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
     if kind in ("all", "person"):
         flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}}
@@ -1333,7 +1419,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
             items.append(feed_item("person", u["username"], f"u:{u['_id']}",
                                    p.get("full_name") or u["username"], p.get("headline", ""),
                                    p.get("bio", ""), place,
-                                   f"/img/u/{u['username']}" if u.get("photo") else None,
+                                   feed_image(u.get("photo"), f"/img/u/{u['username']}"),
                                    u["_id"].generation_time, u.get("views"), u.get("likes"), sc))
     if kind in ("all", "job"):
         flt = {"status": "open"}
@@ -1407,7 +1493,15 @@ async def feed_like(data: LikeIn, user=Depends(current_user)):
     return {"liked": liked, "likes": count}
 
 
+def feed_image(stored, path):
+    if not stored:
+        return None
+    return thumb(stored) if stored.startswith("https://") else path
+
+
 def image_response(data_url):
+    if data_url and data_url.startswith("https://"):
+        return RedirectResponse(data_url, status_code=302, headers={"Cache-Control": "public, max-age=300"})
     if not data_url or "," not in data_url:
         raise HTTPException(404, "No image")
     import base64
