@@ -23,7 +23,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 8 | Business upgrades: map, quotes, invoices, booking requests, followers' announcements | Done. Map and near-me search already existed from earlier steps, so this step added followers, news, booking day, quotes and invoices |
 | 9 | Communication: announcements with read receipts, memos, minutes, channels, meetings | Done. Chat refreshes every 8 seconds (no live socket); calls are step 12 |
 | 10 | Personal upgrades: portfolio, personal vault | Done. Vault is private to the owner; sharing a vault file with an employer is not built |
-| 11 | Member and Partner spaces | To do |
+| 11 | Member and Partner spaces | Done (Member = organisation member, Partner = supplier/contractor/client; no PIN for these spaces) |
 | 12 | In-app calls (after real usage) | To do |
 | 13 | Phones and desktop: Firebase, store builds, real-device tests, Windows installer, Next.js security upgrade | To do, needs the owner's accounts and devices |
 | 14 | Legal review of Terms and Privacy, NDPC registration | To do, needs the lawyer |

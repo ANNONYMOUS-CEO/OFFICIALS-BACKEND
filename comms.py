@@ -60,12 +60,14 @@ class PostIn(BaseModel):
     body: str = Field(min_length=1, max_length=5000)
     department: str | None = Field(None, max_length=80)
     requires_ack: bool = False
+    to_members: bool = False
+    to_partners: bool = False
 
 
 async def _post_row(p, c, user, manager, total=None, names=None):
     read = await M.db.post_reads.find_one({"post": p["_id"], "user": user["_id"]}, {"_id": 1})
     row = {"id": str(p["_id"]), "kind": p["kind"], "title": p["title"], "body": p["body"], "department": p.get("department"), "requires_ack": p["requires_ack"],
-           "by": p["by_name"], "created": p["created"].isoformat(), "read": bool(read)}
+           "by": p["by_name"], "created": p["created"].isoformat(), "read": bool(read), "to_members": bool(p.get("to_members")), "to_partners": bool(p.get("to_partners"))}
     if manager:
         reads = [r async for r in M.db.post_reads.find({"post": p["_id"]})]
         row["read_count"] = len(reads)
@@ -87,12 +89,16 @@ async def create_post(cid: str, data: PostIn, user=Depends(M.current_user)):
     if dept and not ids:
         raise HTTPException(422, "No one is in that department yet")
     ids = [i for i in ids if i != user["_id"]]
-    doc = {"company": c["_id"], "kind": data.kind, "title": data.title.strip(), "body": data.body.strip(), "department": dept, "requires_ack": data.requires_ack,
+    doc = {"company": c["_id"], "kind": data.kind, "title": data.title.strip(), "body": data.body.strip(), "department": dept, "requires_ack": data.requires_ack, "to_members": data.to_members, "to_partners": data.to_partners,
            "by": user["_id"], "by_name": (user.get("profile") or {}).get("full_name") or user["username"], "created": now(), "audience_ids": ids, "audience_size": len(ids)}
     res = await M.db.company_posts.insert_one(doc)
     label = "Memo" if data.kind == "memo" else "Announcement"
     for uid in ids[:NOTIFY_CAP]:
         await M.notify(uid, f"{label} from {c['name']}: {doc['title']}", f"/company/{cid}/hub")
+    wanted = [t for t, on in (("member", data.to_members), ("partner", data.to_partners)) if on]
+    if wanted:
+        async for l in M.db.company_links.find({"company": c["_id"], "status": "active", "type": {"$in": wanted}}).limit(NOTIFY_CAP):
+            await M.notify(l["user"], f"{label} from {c['name']}: {doc['title']}", f"/link/{l['_id']}")
     return {"id": str(res.inserted_id), "told": min(len(ids), NOTIFY_CAP)}
 
 

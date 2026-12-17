@@ -4,6 +4,7 @@ A person has one login. What they can open is a list of spaces, worked out from 
   personal           everyone
   business:{slug}    each business page they own
   company:{cid}      each company they are an active member of (shown as "Company" for admins, "Staff" for others)
+  member:{cid}, partner:{cid}   each company that invited them as a member or partner and they accepted (see links.py)
 
 Each space can hold its own display details (how that company or the public sees them) and an optional PIN.
 A PIN-protected space needs an unlock token (header X-Space-Token) for sensitive actions. Companies can require
@@ -42,6 +43,10 @@ async def user_spaces(user) -> list[dict]:
         out.append({"id": sid, "kind": "company" if admin else "staff", "label": c["name"],
                     "sub": "Company admin" if admin else f"Staff ({role})", "company_id": str(c["_id"]), "role": role,
                     "has_pin": sid in pins, "pin_required": bool(c.get("require_pin")), "details": details.get(sid, {})})
+    async for l in M.db.company_links.find({"user": user["_id"], "status": "active"}).limit(20):
+        sid = f"{l['type']}:{l['company']}"
+        out.append({"id": sid, "kind": l["type"], "label": l.get("company_name", ""), "sub": ("Member" if l["type"] == "member" else "Partner") + (f" {l['number']}" if l.get("number") else ""),
+                    "link_id": str(l["_id"]), "company_id": str(l["company"]), "has_pin": False, "pin_required": False, "no_pin": True, "details": details.get(sid, {})})
     return out
 
 
@@ -138,6 +143,8 @@ async def set_pin(space_id: str, data: PinIn, user=Depends(M.current_user)):
     s = await find_space(user, space_id)
     if s["kind"] == "personal":
         raise HTTPException(400, "Your personal account uses the app lock instead of a PIN")
+    if s.get("no_pin"):
+        raise HTTPException(400, "Member and partner accounts do not use a PIN")
     _check_password(user, data.password)
     hashed = bcrypt.hashpw(data.pin.encode(), bcrypt.gensalt())
     await M.db.users.update_one({"_id": user["_id"]}, {"$set": {f"space_pins.{_key(space_id)}": hashed}})

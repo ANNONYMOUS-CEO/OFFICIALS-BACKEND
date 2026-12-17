@@ -24,7 +24,7 @@ SOON_DAYS = 30
 KINDS = ("cac_certificate", "cac_status_report", "memart", "tax_clearance", "tin", "vat", "pension", "itf", "nsitf", "bpp",
          "operating_licence", "insurance", "financial_statement", "award", "contract", "other")
 SIZES = ("1-10", "11-50", "51-200", "201-500", "500+")
-VIS = ("private", "staff", "public")
+VIS = ("private", "staff", "public", "members", "partners")
 MAGIC = (("data:image/jpeg;base64,", b"\xff\xd8\xff"), ("data:image/png;base64,", b"\x89PNG\r\n\x1a\n"), ("data:application/pdf;base64,", b"%PDF"))
 
 
@@ -264,7 +264,7 @@ async def _doc(c, did, user, need_manager=False):
     if not d:
         raise HTTPException(404, "Document not found")
     manager = _is_manager(c, user)
-    if (need_manager or d["visibility"] == "private") and not manager:
+    if (need_manager or d["visibility"] not in ("staff", "public")) and not manager:
         raise HTTPException(403, "You do not have access to this document")
     return d
 
