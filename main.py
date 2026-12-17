@@ -60,6 +60,9 @@ async def indexes():
     await db.requests.create_index([("customer", 1), ("at", -1)])
     await db.designs.create_index([("space", 1), ("updated", -1)])
     await db.company_docs.create_index([("company", 1), ("created", -1)])
+    await db.company_staff.create_index([("company", 1), ("user", 1)])
+    await db.id_cards.create_index("token", unique=True)
+    await db.id_cards.create_index([("company", 1), ("user", 1)])
     await db.companies.create_index("profile.slug")
     await db.brands.create_index("space")
 
@@ -925,6 +928,7 @@ async def remove_member(cid: str, username: str, user=Depends(current_user)):
     if target["user"] == c["owner"]:
         raise HTTPException(409, "The admin cannot be removed")
     await db.companies.update_one({"_id": c["_id"]}, {"$pull": {"members": {"user": target["user"]}}})
+    await db.id_cards.update_many({"company": c["_id"], "user": target["user"], "status": "active"}, {"$set": {"status": "revoked", "reason": "left"}})
     return {"ok": True}
 
 
@@ -1747,9 +1751,13 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.trust_requests.delete_many({"kind": "c", "ref": str(c["_id"])})
         await db.designs.delete_many({"space": f"company:{c['_id']}"})
         await db.company_docs.delete_many({"company": c["_id"]})
+        await db.company_staff.delete_many({"company": c["_id"]})
+        await db.id_cards.delete_many({"company": c["_id"]})
         await db.brands.delete_many({"space": f"company:{c['_id']}"})
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
+    await db.company_staff.delete_many({"user": uid})
+    await db.id_cards.delete_many({"user": uid})
     # reviews they wrote (and the averages they were part of)
     written = [r["slug"] async for r in db.reviews.find({"user": uid}, {"slug": 1})]
     await db.reviews.delete_many({"user": uid})
@@ -2108,3 +2116,7 @@ app.include_router(studio_router)
 # ---------- Company profile and document vault (code in company.py) ----------
 from company import router as company_router  # noqa: E402
 app.include_router(company_router)
+
+# ---------- Staff directory and ID cards (code in staff.py) ----------
+from staff import router as staff_router  # noqa: E402
+app.include_router(staff_router)
