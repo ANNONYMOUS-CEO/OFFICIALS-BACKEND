@@ -327,7 +327,9 @@ async def public_company(slug: str):
     docs = [_doc_row(d) async for d in M.db.company_docs.find({"company": c["_id"], "visibility": "public"}, {"file": 1, "title": 1, "kind": 1, "visibility": 1, "number": 1, "issued": 1, "expires": 1})]
     for d in docs:
         d.pop("days_left", None)
-    return {**_public_card(c), **{k: p.get(k) for k in ("about", "mission", "vision", "founded", "size", "rc_number", "address", "phone", "email", "website",
+    b = await M.db.brands.find_one({"space": f"company:{c['_id']}"}) or {}
+    look = {"primary": b.get("primary") or "#0f6b56", "secondary": b.get("secondary") or "#c99a2e", "font": b.get("font") or "DM Sans"}
+    return {**_public_card(c), "look": look, **{k: p.get(k) for k in ("about", "mission", "vision", "founded", "size", "rc_number", "address", "phone", "email", "website",
                                                           "leaders", "services", "projects", "awards", "clients", "cover")}, "documents": docs}
 
 

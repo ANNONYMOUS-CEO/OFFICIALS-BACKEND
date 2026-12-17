@@ -52,6 +52,10 @@ c.put(P, json={**full, "public": False}, headers=A)
 ok("private profile is not public", c.get("/c/acme-ltd").status_code == 404 and c.get("/c?q=acme").json() == [])
 c.put(P, json=full, headers=A)
 
+ok("public page carries brand colours, default if none set", pub["look"] == {"primary": "#0f6b56", "secondary": "#c99a2e", "font": "DM Sans"})
+c.put(f"/brand/company:{cid}", json={"name": "Acme", "primary": "#112233", "secondary": "#445566", "font": "Fraunces"}, headers=A)
+ok("brand colours follow the company brand kit", c.get("/c/acme-ltd").json()["look"] == {"primary": "#112233", "secondary": "#445566", "font": "Fraunces"})
+
 # vault
 V = f"/companies/{cid}/vault"
 today = date.today()
