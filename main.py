@@ -1680,6 +1680,56 @@ async def feed_like(data: LikeIn, user=Depends(current_user)):
     return {"liked": liked, "likes": count}
 
 
+# ---------- Delete my account ----------
+class DeleteMe(BaseModel):
+    password: str = Field(max_length=72)
+
+
+@app.delete("/me", dependencies=[limit("delete-account", 5, 3600)])
+async def delete_account(data: DeleteMe, user=Depends(current_user)):
+    """Removes the person and what they own. Needs their password, so a stolen session cannot do it."""
+    if not bcrypt.checkpw(data.password.encode()[:72], user["password"]):
+        raise HTTPException(403, "That password is not right")
+    uid = user["_id"]
+    # business pages and the reviews, saves and reports about them
+    slugs = [b["slug"] async for b in db.businesses.find({"owner": uid}, {"slug": 1})]
+    if slugs:
+        await db.reviews.delete_many({"slug": {"$in": slugs}})
+        await db.saves.delete_many({"kind": "business", "ref": {"$in": slugs}})
+        await db.reports.delete_many({"kind": "b", "ref": {"$in": slugs}})
+        await db.businesses.delete_many({"owner": uid})
+    # companies they own, with their jobs, applications and letters
+    for c in [c async for c in db.companies.find({"owner": uid}, {"_id": 1})]:
+        job_ids = [j["_id"] async for j in db.jobs.find({"company": c["_id"]}, {"_id": 1})]
+        if job_ids:
+            await db.applications.delete_many({"job": {"$in": job_ids}})
+            await db.saves.delete_many({"kind": "job", "ref": {"$in": [str(j) for j in job_ids]}})
+            await db.jobs.delete_many({"_id": {"$in": job_ids}})
+        await db.company_letters.delete_many({"company": c["_id"]})
+        await db.companies.delete_one({"_id": c["_id"]})
+    await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
+    # reviews they wrote (and the averages they were part of)
+    written = [r["slug"] async for r in db.reviews.find({"user": uid}, {"slug": 1})]
+    await db.reviews.delete_many({"user": uid})
+    for slug in set(written):
+        await refresh_rating(slug)
+    # chats, alerts and everything else tied to them
+    conv_ids = [c["_id"] async for c in db.conversations.find({"members": uid}, {"_id": 1})]
+    if conv_ids:
+        await db.messages.delete_many({"conv": {"$in": conv_ids}})
+        await db.conversations.delete_many({"_id": {"$in": conv_ids}})
+    await db.applications.delete_many({"applicant": uid})
+    for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications"):
+        await db[coll].delete_many({"user": uid})
+    await db.reports.delete_many({"by": uid})
+    await db.letters.delete_many({"owner": uid})
+    await db.users.delete_one({"_id": uid})
+    await drop_images([f"officials/u/{uid}"])
+    for slug in slugs:
+        await drop_images(prefix=f"officials/b/{slug}")
+    return {"ok": True}
+
+
 # ---------- Reviews and ratings ----------
 class ReviewIn(BaseModel):
     rating: int = Field(ge=1, le=5)
