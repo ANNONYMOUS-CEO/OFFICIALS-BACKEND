@@ -1568,6 +1568,49 @@ async def user_image(username: str):
     return image_response(d and d.get("photo"))
 
 
+# ---------- Link previews (name, text and picture for WhatsApp, Facebook, X ...) ----------
+def og_image(stored, path):
+    if not stored:
+        return None
+    if stored.startswith("https://"):
+        return stored.replace("/image/upload/", "/image/upload/w_1200,h_630,c_fill,f_jpg,q_auto/", 1)
+    return path
+
+
+def clip(text, n=200):
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+@app.get("/preview/{kind}/{ref}", dependencies=[limit("preview", 600, 60)])
+async def preview(kind: str, ref: str):
+    """Public, tiny, and it does not count as a page view. Only what the public page already shows."""
+    if kind == "b":
+        d = await db.businesses.find_one({"slug": ref})
+        if not d:
+            raise HTTPException(404, "No such page")
+        sub = " · ".join(x for x in (d.get("category"), d.get("city")) if x)
+        return {"title": d["name"], "description": clip(d.get("description") or sub or "Business page on Officials"),
+                "image": og_image(d.get("logo"), f"/img/b/{ref}")}
+    if kind == "u":
+        u = await db.users.find_one({"username": ref})
+        if not u:
+            raise HTTPException(404, "No such page")
+        p = u.get("profile", {})
+        return {"title": p.get("full_name") or ref,
+                "description": clip(p.get("headline") or p.get("bio") or "Profile on Officials"),
+                "image": og_image(u.get("photo"), f"/img/u/{ref}")}
+    if kind == "jobs":
+        j = await db.jobs.find_one({"_id": oid(ref)})
+        if not j or j.get("status") != "open":
+            raise HTTPException(404, "Job not found")
+        where = ", ".join(x for x in (j.get("city"), j.get("state")) if x)
+        head = " · ".join(x for x in (j.get("company_name"), where, j.get("pay")) if x)
+        return {"title": j["title"], "description": clip(head + (". " if head else "") + j.get("description", "")),
+                "image": None}
+    raise HTTPException(404, "Not found")
+
+
 # ---------- Password reset and change ----------
 class Forgot(BaseModel):
     email: EmailStr
