@@ -117,8 +117,51 @@ async def current_user(cred=Depends(HTTPBearer())):
     return user
 
 
+def _has_mail_records(domain: str):
+    """True/False when DNS gives a clear answer, None when DNS itself seems unreliable."""
+    import dns.exception
+    import dns.resolver
+    def lookup(name, kind):
+        try:
+            dns.resolver.resolve(name, kind, lifetime=3)
+            return True
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            return False
+    try:
+        if lookup(domain, "MX") or lookup(domain, "A") or lookup(domain, "AAAA"):
+            return True
+        if not lookup("gmail.com", "MX"):  # control: if even this fails, our DNS is the problem, not their address
+            return None
+        return False
+    except Exception:
+        return None
+
+
+_domain_cache: dict = {}
+
+
+async def email_domain_ok(email: str) -> bool:
+    """False only when the domain clearly cannot receive mail (it does not exist or has no mail server).
+    Anything uncertain lets the person through; the confirmation email is the real test."""
+    import asyncio
+    domain = email.rsplit("@", 1)[-1].lower()
+    if domain in _domain_cache:
+        return _domain_cache[domain]
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_has_mail_records, domain), 12)
+    except Exception:
+        return True
+    if res is None:
+        return True
+    if len(_domain_cache) < 5000:
+        _domain_cache[domain] = res
+    return res
+
+
 @app.post("/register", dependencies=[limit("register", 20, 3600)])
 async def register(data: Register):
+    if not await email_domain_ok(data.email):
+        raise HTTPException(422, "That email address looks wrong: its domain cannot receive mail. Please check the spelling.")
     hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
     try:
         result = await db.users.insert_one({
