@@ -69,6 +69,32 @@ class Profile(BaseModel):
     listed: bool = False  # opt in to appear in the public feed
 
 
+# ---------- Rate limits (per server, in memory; they reset when the server restarts) ----------
+import time
+from collections import defaultdict, deque
+from fastapi import Request
+
+_hits = defaultdict(deque)
+
+
+def limit(name: str, count: int, seconds: int):
+    async def check(request: Request):
+        # Render adds the real address at the end of X-Forwarded-For, so that is the one to trust.
+        fwd = request.headers.get("x-forwarded-for", "")
+        ip = fwd.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
+        q = _hits[(name, ip)]
+        now = time.monotonic()
+        while q and now - q[0] > seconds:
+            q.popleft()
+        if len(q) >= count:
+            raise HTTPException(429, "Too many tries. Please wait a few minutes and try again.")
+        q.append(now)
+        if len(_hits) > 20000:  # keep memory small
+            for k in [k for k, v in _hits.items() if not v or now - v[-1] > seconds][:5000]:
+                _hits.pop(k, None)
+    return Depends(check)
+
+
 def token(user_id) -> dict:
     exp = datetime.now(timezone.utc) + timedelta(days=1)
     return {"token": jwt.encode({"sub": str(user_id), "exp": exp}, SECRET, "HS256")}
@@ -85,7 +111,7 @@ async def current_user(cred=Depends(HTTPBearer())):
     return user
 
 
-@app.post("/register")
+@app.post("/register", dependencies=[limit("register", 20, 3600)])
 async def register(data: Register):
     hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
     try:
@@ -98,7 +124,7 @@ async def register(data: Register):
     return token(result.inserted_id)
 
 
-@app.post("/login")
+@app.post("/login", dependencies=[limit("login", 20, 300)])
 async def login(data: Login):
     user = await db.users.find_one({"email": data.email.lower()})
     if not user or not bcrypt.checkpw(data.password.encode()[:72], user["password"]):
@@ -349,7 +375,7 @@ async def get_business(slug: str):
     return public_biz(doc)
 
 
-@app.post("/b/{slug}/report")
+@app.post("/b/{slug}/report", dependencies=[limit("report", 5, 3600)])
 async def report_business(slug: str, data: Report):
     if not await db.businesses.find_one({"slug": slug}, {"_id": 1}):
         raise HTTPException(404, "No such page")
@@ -453,12 +479,42 @@ def require_admin(company, user):
         raise HTTPException(403, "Only the company admin can do this")
 
 
+ROLE_PATTERN = "^(member|hr|approver)$"
+
+
+def role_of(company, user):
+    """admin (the owner), hr, approver or member. None if the person is not an active member."""
+    if company["owner"] == user["_id"]:
+        return "admin"
+    m = next((m for m in company["members"] if m["user"] == user["_id"] and m["status"] == "active"), None)
+    return m.get("role", "member") if m else None
+
+
+def require_hr(company, user):
+    if role_of(company, user) not in ("admin", "hr"):
+        raise HTTPException(403, "Only the company admin or HR can do this")
+
+
+def may_stamp(company, user):
+    return role_of(company, user) in ("admin", "approver")
+
+
+async def hr_company(company_id, user):
+    c = await db.companies.find_one({"_id": company_id})
+    return c if c and role_of(c, user) in ("admin", "hr") else None
+
+
 class NewCompany(BaseModel):
     name: str = Field(min_length=2, max_length=100)
 
 
 class Invite(BaseModel):
     username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+    role: str = Field("member", pattern=ROLE_PATTERN)
+
+
+class RoleChange(BaseModel):
+    role: str = Field(pattern=ROLE_PATTERN)
 
 
 class Respond(BaseModel):
@@ -480,7 +536,8 @@ async def my_companies(user=Depends(current_user)):
     out = {"companies": [], "invitations": []}
     async for c in db.companies.find({"members.user": user["_id"]}):
         mine = next(m for m in c["members"] if m["user"] == user["_id"])
-        row = {"id": str(c["_id"]), "name": c["name"], "is_admin": c["owner"] == user["_id"]}
+        row = {"id": str(c["_id"]), "name": c["name"], "is_admin": c["owner"] == user["_id"],
+               "role": role_of(c, user) if mine["status"] == "active" else None}
         out["companies" if mine["status"] == "active" else "invitations"].append(row)
     return out
 
@@ -492,16 +549,22 @@ async def get_company(cid: str, user=Depends(current_user)):
     async for u in db.users.find({"_id": {"$in": [m["user"] for m in c["members"]]}}, {"profile.full_name": 1}):
         names[u["_id"]] = u.get("profile", {}).get("full_name", "")
     admin = c["owner"] == user["_id"]
+    my_role = role_of(c, user)
     members = [{"username": m["username"], "full_name": names.get(m["user"], ""),
-                "status": m["status"], "owner": m["user"] == c["owner"]}
-               for m in c["members"] if admin or m["status"] == "active"]
-    return {"id": cid, "name": c["name"], "stamp": c.get("stamp"), "is_admin": admin, "members": members}
+                "status": m["status"], "owner": m["user"] == c["owner"],
+                "role": "admin" if m["user"] == c["owner"] else m.get("role", "member")}
+               for m in c["members"] if my_role in ("admin", "hr") or m["status"] == "active"]
+    return {"id": cid, "name": c["name"], "stamp": c.get("stamp"), "is_admin": admin,
+            "my_role": my_role, "can_hire": my_role in ("admin", "hr"),
+            "can_stamp": may_stamp(c, user) and bool(c.get("stamp")), "members": members}
 
 
 @app.post("/companies/{cid}/invite")
 async def invite_member(cid: str, data: Invite, user=Depends(current_user)):
     c = await member_company(cid, user)
-    require_admin(c, user)
+    require_hr(c, user)
+    if data.role != "member":
+        require_admin(c, user)
     target = await db.users.find_one({"username": data.username})
     if not target:
         raise HTTPException(404, "No one has that username")
@@ -510,8 +573,26 @@ async def invite_member(cid: str, data: Invite, user=Depends(current_user)):
     if len(c["members"]) >= 50:
         raise HTTPException(409, "A company can have up to 50 members")
     await db.companies.update_one({"_id": c["_id"]}, {"$push": {"members": {
-        "user": target["_id"], "username": target["username"], "status": "invited"}}})
+        "user": target["_id"], "username": target["username"], "status": "invited",
+        "role": data.role}}})
     await notify(target["_id"], f"You are invited to join {c['name']}", "/company")
+    return {"ok": True}
+
+
+@app.put("/companies/{cid}/members/{username}/role")
+async def set_member_role(cid: str, username: str, data: RoleChange, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    require_admin(c, user)
+    target = next((m for m in c["members"] if m["username"] == username), None)
+    if not target:
+        raise HTTPException(404, "Member not found")
+    if target["user"] == c["owner"]:
+        raise HTTPException(409, "The admin's role cannot be changed")
+    await db.companies.update_one({"_id": c["_id"], "members.user": target["user"]},
+                                  {"$set": {"members.$.role": data.role}})
+    if target["status"] == "active":
+        label = {"member": "a member", "hr": "HR", "approver": "an approver"}[data.role]
+        await notify(target["user"], f"You are now {label} at {c['name']}", f"/company/{c['_id']}")
     return {"ok": True}
 
 
@@ -627,7 +708,7 @@ async def get_company_letter(cid: str, lid: str, user=Depends(current_user)):
             "signature": d.get("signature"), "stamp": d.get("stamp"),
             "can_decide": pending and d["to"] == user["_id"],
             "can_withdraw": pending and d["from"] == user["_id"],
-            "can_stamp": c["owner"] == user["_id"] and bool(c.get("stamp")),
+            "can_stamp": may_stamp(c, user) and bool(c.get("stamp")),
             "has_signature": bool(user.get("signature"))}
 
 
@@ -643,7 +724,8 @@ async def decide_letter(cid: str, lid: str, data: Decision, user=Depends(current
             raise HTTPException(422, "Add your signature first")
         update["signature"] = user["signature"]
     if data.approve and data.stamp:
-        require_admin(c, user)
+        if not may_stamp(c, user):
+            raise HTTPException(403, "Only the company admin or an approver can add the company stamp")
         if not c.get("stamp"):
             raise HTTPException(422, "Your company has no stamp yet")
         update["stamp"] = c["stamp"]
@@ -663,7 +745,7 @@ async def withdraw_letter(cid: str, lid: str, user=Depends(current_user)):
     return {"ok": True}
 
 
-@app.get("/verify/{ref}")
+@app.get("/verify/{ref}", dependencies=[limit("verify", 60, 60)])
 async def verify_letter(ref: str):
     d = await db.company_letters.find_one({"ref": ref.upper()})
     if not d:
@@ -709,7 +791,7 @@ def job_out(j):
 
 async def admin_job(jid: str, user):
     job = await db.jobs.find_one({"_id": oid(jid)})
-    company = job and await db.companies.find_one({"_id": job["company"], "owner": user["_id"]})
+    company = job and await hr_company(job["company"], user)
     if not job or not company:
         raise HTTPException(404, "Job not found")
     return job, company
@@ -717,7 +799,7 @@ async def admin_job(jid: str, user):
 
 async def admin_application(aid: str, user):
     app_doc = await db.applications.find_one({"_id": oid(aid)})
-    company = app_doc and await db.companies.find_one({"_id": app_doc["company"], "owner": user["_id"]})
+    company = app_doc and await hr_company(app_doc["company"], user)
     if not app_doc or not company:
         raise HTTPException(404, "Application not found")
     return app_doc, company
@@ -726,7 +808,7 @@ async def admin_application(aid: str, user):
 @app.post("/companies/{cid}/jobs")
 async def post_job(cid: str, data: JobIn, user=Depends(current_user)):
     c = await member_company(cid, user)
-    require_admin(c, user)
+    require_hr(c, user)
     if await db.jobs.count_documents({"company": c["_id"], "status": "open"}) >= 20:
         raise HTTPException(409, "You can have up to 20 open jobs. Close one first.")
     result = await db.jobs.insert_one({
@@ -738,7 +820,7 @@ async def post_job(cid: str, data: JobIn, user=Depends(current_user)):
 @app.get("/companies/{cid}/jobs")
 async def company_jobs(cid: str, user=Depends(current_user)):
     c = await member_company(cid, user)
-    require_admin(c, user)
+    require_hr(c, user)
     out = []
     async for j in db.jobs.find({"company": c["_id"]}).sort("_id", -1).limit(50):
         out.append({**job_out(j), "applicants": await db.applications.count_documents({"job": j["_id"]})})
@@ -808,10 +890,13 @@ async def apply_for_job(jid: str, data: Apply, user=Depends(current_user)):
             "snapshot": snapshot})
     except DuplicateKeyError:
         raise HTTPException(409, "You have already applied for this job")
-    owner = await db.companies.find_one({"_id": job["company"]}, {"owner": 1})
-    if owner:
-        await notify(owner["owner"], f"{display_name(user)} applied for {job['title']}",
-                     f"/company/{job['company']}/jobs/{job['_id']}")
+    company = await db.companies.find_one({"_id": job["company"]}, {"owner": 1, "members": 1})
+    if company:
+        hr = {company["owner"]} | {m["user"] for m in company["members"]
+                                   if m["status"] == "active" and m.get("role") == "hr"}
+        for person in hr - {user["_id"]}:
+            await notify(person, f"{display_name(user)} applied for {job['title']}",
+                         f"/company/{job['company']}/jobs/{job['_id']}")
     return {"ok": True}
 
 
