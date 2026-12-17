@@ -1,0 +1,1134 @@
+import os
+from datetime import datetime, timedelta, timezone
+
+import bcrypt
+import jwt
+from bson import ObjectId
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator
+from pymongo.errors import DuplicateKeyError
+
+SECRET = os.environ["SECRET_KEY"]
+db = AsyncIOMotorClient(os.environ["MONGODB_URL"])[os.getenv("DB_NAME", "officials")]
+app = FastAPI(title="Officials API")
+app.add_middleware(CORSMiddleware, allow_origins=[os.environ["FRONTEND_URL"]],
+                   allow_methods=["*"], allow_headers=["*"])
+
+
+@app.on_event("startup")
+async def indexes():
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("username", unique=True)
+    await db.businesses.create_index("slug", unique=True)
+    await db.businesses.create_index("owner")
+    await db.businesses.create_index([("location", "2dsphere")])
+    await db.company_letters.create_index("ref", unique=True)
+    await db.company_letters.create_index([("company", 1), ("to", 1)])
+    await db.company_letters.create_index([("company", 1), ("from", 1)])
+    await db.companies.create_index("members.user")
+    await db.jobs.create_index("company")
+    await db.jobs.create_index([("status", 1), ("_id", -1)])
+    await db.applications.create_index([("job", 1), ("applicant", 1)], unique=True)
+    await db.applications.create_index("applicant")
+    await db.notifications.create_index([("user", 1), ("_id", -1)])
+    await db.conversations.create_index("key", unique=True)
+    await db.conversations.create_index([("members", 1), ("last_at", -1)])
+    await db.messages.create_index([("conv", 1), ("_id", 1)])
+    await db.devices.create_index("token", unique=True)
+    await db.devices.create_index("user")
+
+
+class Register(BaseModel):
+    email: EmailStr
+    username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+    password: str = Field(min_length=8, max_length=72)
+
+
+class Login(BaseModel):
+    email: EmailStr
+    password: str = Field(max_length=72)
+
+
+class Profile(BaseModel):
+    full_name: str = Field("", max_length=100)
+    headline: str = Field("", max_length=120)
+    bio: str = Field("", max_length=1000)
+    skills: str = Field("", max_length=500)
+    location: str = Field("", max_length=100)
+    phone: str = Field("", max_length=20)
+    website: HttpUrl | None = None
+    show_location: bool = False
+    show_phone: bool = False
+
+
+def token(user_id) -> dict:
+    exp = datetime.now(timezone.utc) + timedelta(days=1)
+    return {"token": jwt.encode({"sub": str(user_id), "exp": exp}, SECRET, "HS256")}
+
+
+async def current_user(cred=Depends(HTTPBearer())):
+    try:
+        uid = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])["sub"]
+        user = await db.users.find_one({"_id": ObjectId(uid)})
+    except Exception:
+        user = None
+    if not user:
+        raise HTTPException(401, "Log in again")
+    return user
+
+
+@app.post("/register")
+async def register(data: Register):
+    hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
+    try:
+        result = await db.users.insert_one({
+            "email": data.email.lower(), "username": data.username,
+            "password": hashed, "profile": {}})
+    except DuplicateKeyError:
+        raise HTTPException(409, "That email or username is already taken")
+    return token(result.inserted_id)
+
+
+@app.post("/login")
+async def login(data: Login):
+    user = await db.users.find_one({"email": data.email.lower()})
+    if not user or not bcrypt.checkpw(data.password.encode()[:72], user["password"]):
+        raise HTTPException(401, "Wrong email or password")
+    return token(user["_id"])
+
+
+@app.get("/me")
+async def me(user=Depends(current_user)):
+    return {"username": user["username"], "profile": user["profile"],
+            "photo": user.get("photo")}
+
+
+@app.put("/me")
+async def save(data: Profile, user=Depends(current_user)):
+    await db.users.update_one({"_id": user["_id"]},
+                              {"$set": {"profile": data.model_dump(mode="json")}})
+    return {"ok": True}
+
+
+@app.get("/u/{username}")
+async def public(username: str):
+    user = await db.users.find_one({"username": username})
+    if not user:
+        raise HTTPException(404, "No such page")
+    p = dict(user["profile"])
+    for field in ("phone", "location"):
+        if not p.pop(f"show_{field}", False):
+            p.pop(field, None)
+    return {"username": username, "profile": p, "photo": user.get("photo")}
+
+
+# ---------- CV and letters ----------
+class Job(BaseModel):
+    role: str = Field("", max_length=100)
+    company: str = Field("", max_length=100)
+    period: str = Field("", max_length=50)
+    details: str = Field("", max_length=1000)
+
+
+class School(BaseModel):
+    school: str = Field("", max_length=100)
+    qualification: str = Field("", max_length=100)
+    period: str = Field("", max_length=50)
+
+
+class CV(BaseModel):
+    experience: list[Job] = Field(default_factory=list, max_length=20)
+    education: list[School] = Field(default_factory=list, max_length=20)
+
+
+class Letter(BaseModel):
+    title: str = Field(max_length=150)
+    body: str = Field(max_length=10000)
+
+
+@app.get("/me/cv")
+async def get_cv(user=Depends(current_user)):
+    return {"cv": user.get("cv", {"experience": [], "education": []}),
+            "profile": user["profile"], "photo": user.get("photo")}
+
+
+@app.put("/me/cv")
+async def save_cv(data: CV, user=Depends(current_user)):
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"cv": data.model_dump()}})
+    return {"ok": True}
+
+
+def letter_out(doc):
+    return {"id": str(doc["_id"]), "title": doc["title"], "body": doc["body"]}
+
+
+@app.get("/letters")
+async def list_letters(user=Depends(current_user)):
+    docs = db.letters.find({"owner": user["_id"]}).sort("_id", -1).limit(200)
+    return [letter_out(d) async for d in docs]
+
+
+@app.post("/letters")
+async def add_letter(data: Letter, user=Depends(current_user)):
+    result = await db.letters.insert_one({"owner": user["_id"], **data.model_dump()})
+    return {"id": str(result.inserted_id)}
+
+
+@app.get("/letters/{letter_id}")
+async def get_letter(letter_id: str, user=Depends(current_user)):
+    try:
+        doc = await db.letters.find_one({"_id": ObjectId(letter_id), "owner": user["_id"]})
+    except Exception:
+        doc = None
+    if not doc:
+        raise HTTPException(404, "Letter not found")
+    return letter_out(doc)
+
+
+@app.delete("/letters/{letter_id}")
+async def delete_letter(letter_id: str, user=Depends(current_user)):
+    try:
+        await db.letters.delete_one({"_id": ObjectId(letter_id), "owner": user["_id"]})
+    except Exception:
+        raise HTTPException(404, "Letter not found")
+    return {"ok": True}
+
+
+# ---------- Profile photo ----------
+class Photo(BaseModel):
+    data: str = Field(max_length=250_000)
+
+
+@app.put("/me/photo")
+async def save_photo(data: Photo, user=Depends(current_user)):
+    if not data.data.startswith("data:image/jpeg;base64,"):
+        raise HTTPException(422, "Use a JPEG photo")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"photo": data.data}})
+    return {"ok": True}
+
+
+@app.delete("/me/photo")
+async def remove_photo(user=Depends(current_user)):
+    await db.users.update_one({"_id": user["_id"]}, {"$unset": {"photo": ""}})
+    return {"ok": True}
+
+
+# ---------- Business and professional pages ----------
+import math
+import re
+
+JPEG = "data:image/jpeg;base64,"
+HANDLE = r"^[A-Za-z0-9._]{0,40}$"
+
+
+def jpeg_only(v):
+    if v and not v.startswith(JPEG):
+        raise ValueError("Use JPEG photos")
+    return v
+
+
+class Item(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    price: str = Field("", max_length=40)
+    description: str = Field("", max_length=500)
+    photo: str | None = Field(None, max_length=90_000)
+
+    @field_validator("photo")
+    @classmethod
+    def _photo(cls, v):
+        return jpeg_only(v)
+
+
+class BusinessIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    category: str = Field("", max_length=60)
+    description: str = Field("", max_length=2000)
+    city: str = Field("", max_length=60)
+    state: str = Field("", max_length=60)
+    address: str = Field("", max_length=200)
+    phone: str = Field("", max_length=20)
+    whatsapp: str = Field("", pattern=r"^\d{0,15}$")
+    email: EmailStr | None = None
+    website: HttpUrl | None = None
+    instagram: str = Field("", pattern=HANDLE)
+    facebook: str = Field("", pattern=HANDLE)
+    tiktok: str = Field("", pattern=HANDLE)
+    x: str = Field("", pattern=HANDLE)
+    logo: str | None = Field(None, max_length=60_000)
+    items: list[Item] = Field(default_factory=list, max_length=12)
+    lat: float | None = Field(None, ge=-90, le=90)
+    lng: float | None = Field(None, ge=-180, le=180)
+
+    @field_validator("logo")
+    @classmethod
+    def _logo(cls, v):
+        return jpeg_only(v)
+
+
+class NewBusiness(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9-]{3,40}$")
+    name: str = Field(min_length=2, max_length=100)
+
+
+class Report(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def public_biz(doc):
+    out = {k: v for k, v in doc.items() if k not in ("_id", "owner", "location")}
+    loc = doc.get("location")
+    if loc:
+        out["lng"], out["lat"] = loc["coordinates"]
+    return out
+
+
+def km_between(lat1, lng1, lat2, lng2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2)
+    return 6371 * 2 * math.asin(math.sqrt(a))
+
+
+@app.post("/businesses")
+async def create_business(data: NewBusiness, user=Depends(current_user)):
+    if await db.businesses.count_documents({"owner": user["_id"]}) >= 5:
+        raise HTTPException(409, "You can have up to 5 business pages")
+    try:
+        await db.businesses.insert_one({
+            "owner": user["_id"], "slug": data.slug, "name": data.name,
+            "category": "", "description": "", "city": "", "state": "", "address": "",
+            "phone": "", "whatsapp": "", "email": None, "website": None,
+            "instagram": "", "facebook": "", "tiktok": "", "x": "", "logo": None, "items": []})
+    except DuplicateKeyError:
+        raise HTTPException(409, "That page address is already taken")
+    return {"slug": data.slug}
+
+
+@app.get("/businesses/mine")
+async def my_businesses(user=Depends(current_user)):
+    docs = db.businesses.find({"owner": user["_id"]}, {"slug": 1, "name": 1}).limit(10)
+    return [{"slug": d["slug"], "name": d["name"]} async for d in docs]
+
+
+@app.put("/businesses/{slug}")
+async def update_business(slug: str, data: BusinessIn, user=Depends(current_user)):
+    fields = data.model_dump(mode="json", exclude={"lat", "lng"})
+    ops = {"$set": fields}
+    if data.lat is not None and data.lng is not None:
+        fields["location"] = {"type": "Point", "coordinates": [data.lng, data.lat]}
+    else:
+        ops["$unset"] = {"location": ""}
+    result = await db.businesses.update_one({"slug": slug, "owner": user["_id"]}, ops)
+    if not result.matched_count:
+        raise HTTPException(404, "Page not found")
+    return {"ok": True}
+
+
+@app.delete("/businesses/{slug}")
+async def delete_business(slug: str, user=Depends(current_user)):
+    result = await db.businesses.delete_one({"slug": slug, "owner": user["_id"]})
+    if not result.deleted_count:
+        raise HTTPException(404, "Page not found")
+    return {"ok": True}
+
+
+@app.get("/b/{slug}")
+async def get_business(slug: str):
+    doc = await db.businesses.find_one({"slug": slug})
+    if not doc:
+        raise HTTPException(404, "No such page")
+    return public_biz(doc)
+
+
+@app.post("/b/{slug}/report")
+async def report_business(slug: str, data: Report):
+    if not await db.businesses.find_one({"slug": slug}, {"_id": 1}):
+        raise HTTPException(404, "No such page")
+    await db.reports.insert_one({"slug": slug, "reason": data.reason,
+                                 "at": datetime.now(timezone.utc)})
+    return {"ok": True}
+
+
+@app.get("/search")
+async def search(q: str = Query("", max_length=60), city: str = Query("", max_length=60),
+                 category: str = Query("", max_length=60),
+                 lat: float | None = Query(None, ge=-90, le=90),
+                 lng: float | None = Query(None, ge=-180, le=180),
+                 radius_km: float = Query(25, gt=0, le=200)):
+    def rx(text):
+        return {"$regex": re.escape(text.strip()), "$options": "i"}
+
+    conditions = []
+    if q.strip():
+        conditions.append({"$or": [{"name": rx(q)}, {"category": rx(q)},
+                                   {"description": rx(q)}, {"items.title": rx(q)}]})
+    if city.strip():
+        conditions.append({"$or": [{"city": rx(city)}, {"state": rx(city)}]})
+    if category.strip():
+        conditions.append({"category": rx(category)})
+    flt = {"$and": conditions} if conditions else {}
+    near = lat is not None and lng is not None
+    if near:
+        flt["location"] = {"$near": {
+            "$geometry": {"type": "Point", "coordinates": [lng, lat]},
+            "$maxDistance": radius_km * 1000}}
+    cursor = db.businesses.find(flt, {"slug": 1, "name": 1, "category": 1, "city": 1,
+                                      "state": 1, "logo": 1, "description": 1, "location": 1})
+    if not near:
+        cursor = cursor.sort("_id", -1)
+    results = []
+    async for d in cursor.limit(30):
+        row = {"slug": d["slug"], "name": d["name"], "category": d.get("category", ""),
+               "city": d.get("city", ""), "state": d.get("state", ""), "logo": d.get("logo"),
+               "description": d.get("description", "")[:140], "distance_km": None}
+        if near and d.get("location"):
+            dlng, dlat = d["location"]["coordinates"]
+            row["distance_km"] = round(km_between(lat, lng, dlat, dlng), 1)
+        results.append(row)
+    return results
+
+
+# ---------- Signature ----------
+import secrets
+
+PNG = "data:image/png;base64,"
+
+
+class PngImage(BaseModel):
+    data: str = Field(max_length=200_000)
+
+    @field_validator("data")
+    @classmethod
+    def _png(cls, v):
+        if not v.startswith(PNG):
+            raise ValueError("Use a PNG image")
+        return v
+
+
+@app.get("/me/signature")
+async def get_signature(user=Depends(current_user)):
+    return {"signature": user.get("signature")}
+
+
+@app.put("/me/signature")
+async def save_signature(data: PngImage, user=Depends(current_user)):
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"signature": data.data}})
+    return {"ok": True}
+
+
+@app.delete("/me/signature")
+async def remove_signature(user=Depends(current_user)):
+    await db.users.update_one({"_id": user["_id"]}, {"$unset": {"signature": ""}})
+    return {"ok": True}
+
+
+# ---------- Companies ----------
+def oid(value: str):
+    try:
+        return ObjectId(value)
+    except Exception:
+        raise HTTPException(404, "Not found")
+
+
+async def member_company(cid: str, user):
+    company = await db.companies.find_one({
+        "_id": oid(cid),
+        "members": {"$elemMatch": {"user": user["_id"], "status": "active"}}})
+    if not company:
+        raise HTTPException(404, "Company not found")
+    return company
+
+
+def require_admin(company, user):
+    if company["owner"] != user["_id"]:
+        raise HTTPException(403, "Only the company admin can do this")
+
+
+class NewCompany(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+
+
+class Invite(BaseModel):
+    username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+
+
+class Respond(BaseModel):
+    accept: bool
+
+
+@app.post("/companies")
+async def create_company(data: NewCompany, user=Depends(current_user)):
+    if await db.companies.count_documents({"owner": user["_id"]}) >= 3:
+        raise HTTPException(409, "You can create up to 3 companies")
+    result = await db.companies.insert_one({
+        "name": data.name, "owner": user["_id"], "stamp": None,
+        "members": [{"user": user["_id"], "username": user["username"], "status": "active"}]})
+    return {"id": str(result.inserted_id)}
+
+
+@app.get("/companies/mine")
+async def my_companies(user=Depends(current_user)):
+    out = {"companies": [], "invitations": []}
+    async for c in db.companies.find({"members.user": user["_id"]}):
+        mine = next(m for m in c["members"] if m["user"] == user["_id"])
+        row = {"id": str(c["_id"]), "name": c["name"], "is_admin": c["owner"] == user["_id"]}
+        out["companies" if mine["status"] == "active" else "invitations"].append(row)
+    return out
+
+
+@app.get("/companies/{cid}")
+async def get_company(cid: str, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    names = {}
+    async for u in db.users.find({"_id": {"$in": [m["user"] for m in c["members"]]}}, {"profile.full_name": 1}):
+        names[u["_id"]] = u.get("profile", {}).get("full_name", "")
+    admin = c["owner"] == user["_id"]
+    members = [{"username": m["username"], "full_name": names.get(m["user"], ""),
+                "status": m["status"], "owner": m["user"] == c["owner"]}
+               for m in c["members"] if admin or m["status"] == "active"]
+    return {"id": cid, "name": c["name"], "stamp": c.get("stamp"), "is_admin": admin, "members": members}
+
+
+@app.post("/companies/{cid}/invite")
+async def invite_member(cid: str, data: Invite, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    require_admin(c, user)
+    target = await db.users.find_one({"username": data.username})
+    if not target:
+        raise HTTPException(404, "No one has that username")
+    if any(m["user"] == target["_id"] for m in c["members"]):
+        raise HTTPException(409, "Already invited or already a member")
+    if len(c["members"]) >= 50:
+        raise HTTPException(409, "A company can have up to 50 members")
+    await db.companies.update_one({"_id": c["_id"]}, {"$push": {"members": {
+        "user": target["_id"], "username": target["username"], "status": "invited"}}})
+    await notify(target["_id"], f"You are invited to join {c['name']}", "/company")
+    return {"ok": True}
+
+
+@app.post("/companies/{cid}/respond")
+async def respond_to_invite(cid: str, data: Respond, user=Depends(current_user)):
+    c = await db.companies.find_one({
+        "_id": oid(cid), "members": {"$elemMatch": {"user": user["_id"], "status": "invited"}}})
+    if not c:
+        raise HTTPException(404, "No invitation found")
+    if data.accept:
+        await db.companies.update_one({"_id": c["_id"], "members.user": user["_id"]},
+                                      {"$set": {"members.$.status": "active"}})
+        await notify(c["owner"], f"{display_name(user)} joined {c['name']}", f"/company/{c['_id']}")
+    else:
+        await db.companies.update_one({"_id": c["_id"]}, {"$pull": {"members": {"user": user["_id"]}}})
+    return {"ok": True}
+
+
+@app.delete("/companies/{cid}/members/{username}")
+async def remove_member(cid: str, username: str, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    if c["owner"] != user["_id"] and username != user["username"]:
+        raise HTTPException(403, "Only the company admin can remove other members")
+    target = next((m for m in c["members"] if m["username"] == username), None)
+    if not target:
+        raise HTTPException(404, "Member not found")
+    if target["user"] == c["owner"]:
+        raise HTTPException(409, "The admin cannot be removed")
+    await db.companies.update_one({"_id": c["_id"]}, {"$pull": {"members": {"user": target["user"]}}})
+    return {"ok": True}
+
+
+@app.put("/companies/{cid}/stamp")
+async def save_stamp(cid: str, data: PngImage, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    require_admin(c, user)
+    await db.companies.update_one({"_id": c["_id"]}, {"$set": {"stamp": data.data}})
+    return {"ok": True}
+
+
+# ---------- Letters for approval ----------
+class CompanyLetter(BaseModel):
+    to: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+    subject: str = Field(min_length=2, max_length=150)
+    body: str = Field(min_length=2, max_length=10000)
+
+
+class Decision(BaseModel):
+    approve: bool
+    comment: str = Field("", max_length=500)
+    sign: bool = True
+    stamp: bool = False
+
+
+def display_name(user):
+    return user.get("profile", {}).get("full_name") or user["username"]
+
+
+def letter_row(d):
+    return {"id": str(d["_id"]), "ref": d["ref"], "subject": d["subject"], "status": d["status"],
+            "from_name": d["from_name"], "from_username": d["from_username"],
+            "to_name": d["to_name"], "to_username": d["to_username"],
+            "created": d["created"].isoformat()}
+
+
+@app.post("/companies/{cid}/letters")
+async def send_company_letter(cid: str, data: CompanyLetter, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    target = next((m for m in c["members"]
+                   if m["username"] == data.to and m["status"] == "active"), None)
+    if not target or target["user"] == user["_id"]:
+        raise HTTPException(422, "Choose another member of this company")
+    recipient = await db.users.find_one({"_id": target["user"]})
+    ref = "OFF-" + secrets.token_hex(4).upper()
+    result = await db.company_letters.insert_one({
+        "company": c["_id"], "company_name": c["name"], "ref": ref,
+        "from": user["_id"], "from_username": user["username"], "from_name": display_name(user),
+        "to": recipient["_id"], "to_username": recipient["username"], "to_name": display_name(recipient),
+        "subject": data.subject, "body": data.body, "status": "pending",
+        "created": datetime.now(timezone.utc)})
+    await notify(recipient["_id"], f"{display_name(user)} sent you a letter for approval: {data.subject}",
+                 f"/company/{cid}/letter/{result.inserted_id}")
+    return {"id": str(result.inserted_id), "ref": ref}
+
+
+@app.get("/companies/{cid}/letters")
+async def company_letters(cid: str, box: str = Query("inbox", pattern="^(inbox|sent)$"),
+                          user=Depends(current_user)):
+    c = await member_company(cid, user)
+    key = "to" if box == "inbox" else "from"
+    docs = db.company_letters.find({"company": c["_id"], key: user["_id"]},
+                                   {"body": 0, "signature": 0, "stamp": 0}).sort("_id", -1).limit(100)
+    return [letter_row(d) async for d in docs]
+
+
+async def own_letter(cid: str, lid: str, user):
+    c = await member_company(cid, user)
+    d = await db.company_letters.find_one({
+        "_id": oid(lid), "company": c["_id"],
+        "$or": [{"from": user["_id"]}, {"to": user["_id"]}]})
+    if not d:
+        raise HTTPException(404, "Letter not found")
+    return c, d
+
+
+@app.get("/companies/{cid}/letters/{lid}")
+async def get_company_letter(cid: str, lid: str, user=Depends(current_user)):
+    c, d = await own_letter(cid, lid, user)
+    pending = d["status"] == "pending"
+    return {**letter_row(d), "body": d["body"], "company_name": d["company_name"],
+            "comment": d.get("comment", ""), "decided_by": d.get("decided_by"),
+            "decided_at": d["decided_at"].isoformat() if d.get("decided_at") else None,
+            "signature": d.get("signature"), "stamp": d.get("stamp"),
+            "can_decide": pending and d["to"] == user["_id"],
+            "can_withdraw": pending and d["from"] == user["_id"],
+            "can_stamp": c["owner"] == user["_id"] and bool(c.get("stamp")),
+            "has_signature": bool(user.get("signature"))}
+
+
+@app.post("/companies/{cid}/letters/{lid}/decide")
+async def decide_letter(cid: str, lid: str, data: Decision, user=Depends(current_user)):
+    c, d = await own_letter(cid, lid, user)
+    if d["to"] != user["_id"] or d["status"] != "pending":
+        raise HTTPException(409, "This letter is not waiting for your decision")
+    update = {"status": "approved" if data.approve else "rejected", "comment": data.comment,
+              "decided_by": display_name(user), "decided_at": datetime.now(timezone.utc)}
+    if data.approve and data.sign:
+        if not user.get("signature"):
+            raise HTTPException(422, "Add your signature first")
+        update["signature"] = user["signature"]
+    if data.approve and data.stamp:
+        require_admin(c, user)
+        if not c.get("stamp"):
+            raise HTTPException(422, "Your company has no stamp yet")
+        update["stamp"] = c["stamp"]
+    result = await db.company_letters.update_one({"_id": d["_id"], "status": "pending"}, {"$set": update})
+    if not result.matched_count:
+        raise HTTPException(409, "This letter was already decided")
+    await notify(d["from"], f"Your letter \"{d['subject']}\" was {update['status']}", f"/company/{cid}/letter/{lid}")
+    return {"ok": True}
+
+
+@app.post("/companies/{cid}/letters/{lid}/withdraw")
+async def withdraw_letter(cid: str, lid: str, user=Depends(current_user)):
+    c, d = await own_letter(cid, lid, user)
+    if d["from"] != user["_id"] or d["status"] != "pending":
+        raise HTTPException(409, "Only the sender can withdraw a letter that is still pending")
+    await db.company_letters.update_one({"_id": d["_id"], "status": "pending"}, {"$set": {"status": "withdrawn"}})
+    return {"ok": True}
+
+
+@app.get("/verify/{ref}")
+async def verify_letter(ref: str):
+    d = await db.company_letters.find_one({"ref": ref.upper()})
+    if not d:
+        raise HTTPException(404, "No letter has this reference")
+    return {"ref": d["ref"], "company_name": d["company_name"], "status": d["status"],
+            "decided_by": d.get("decided_by"),
+            "decided_at": d["decided_at"].isoformat() if d.get("decided_at") else None,
+            "created": d["created"].isoformat()}
+
+
+# ---------- Jobs and hiring ----------
+JOB_TYPES = "^(full-time|part-time|contract|internship|gig)$"
+
+
+class JobIn(BaseModel):
+    title: str = Field(min_length=3, max_length=100)
+    description: str = Field(min_length=10, max_length=5000)
+    city: str = Field("", max_length=60)
+    state: str = Field("", max_length=60)
+    type: str = Field("full-time", pattern=JOB_TYPES)
+    pay: str = Field("", max_length=60)
+
+
+class JobOpen(BaseModel):
+    open: bool
+
+
+class Apply(BaseModel):
+    message: str = Field("", max_length=1500)
+    share_contact: bool = True
+
+
+class AppStatus(BaseModel):
+    status: str = Field(pattern="^(new|shortlisted|rejected)$")
+
+
+def job_out(j):
+    return {"id": str(j["_id"]), "title": j["title"], "description": j["description"],
+            "city": j["city"], "state": j["state"], "type": j["type"], "pay": j["pay"],
+            "status": j["status"], "company_name": j["company_name"],
+            "created": j["created"].isoformat()}
+
+
+async def admin_job(jid: str, user):
+    job = await db.jobs.find_one({"_id": oid(jid)})
+    company = job and await db.companies.find_one({"_id": job["company"], "owner": user["_id"]})
+    if not job or not company:
+        raise HTTPException(404, "Job not found")
+    return job, company
+
+
+async def admin_application(aid: str, user):
+    app_doc = await db.applications.find_one({"_id": oid(aid)})
+    company = app_doc and await db.companies.find_one({"_id": app_doc["company"], "owner": user["_id"]})
+    if not app_doc or not company:
+        raise HTTPException(404, "Application not found")
+    return app_doc, company
+
+
+@app.post("/companies/{cid}/jobs")
+async def post_job(cid: str, data: JobIn, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    require_admin(c, user)
+    if await db.jobs.count_documents({"company": c["_id"], "status": "open"}) >= 20:
+        raise HTTPException(409, "You can have up to 20 open jobs. Close one first.")
+    result = await db.jobs.insert_one({
+        **data.model_dump(), "company": c["_id"], "company_name": c["name"],
+        "status": "open", "created": datetime.now(timezone.utc)})
+    return {"id": str(result.inserted_id)}
+
+
+@app.get("/companies/{cid}/jobs")
+async def company_jobs(cid: str, user=Depends(current_user)):
+    c = await member_company(cid, user)
+    require_admin(c, user)
+    out = []
+    async for j in db.jobs.find({"company": c["_id"]}).sort("_id", -1).limit(50):
+        out.append({**job_out(j), "applicants": await db.applications.count_documents({"job": j["_id"]})})
+    return out
+
+
+@app.put("/jobs/{jid}/open")
+async def set_job_open(jid: str, data: JobOpen, user=Depends(current_user)):
+    job, _ = await admin_job(jid, user)
+    await db.jobs.update_one({"_id": job["_id"]}, {"$set": {"status": "open" if data.open else "closed"}})
+    return {"ok": True}
+
+
+@app.get("/jobs")
+async def search_jobs(q: str = Query("", max_length=60), city: str = Query("", max_length=60),
+                      type: str = Query("", pattern="^(|full-time|part-time|contract|internship|gig)$")):
+    def rx(text):
+        return {"$regex": re.escape(text.strip()), "$options": "i"}
+
+    conditions = [{"status": "open"}]
+    if q.strip():
+        conditions.append({"$or": [{"title": rx(q)}, {"description": rx(q)}, {"company_name": rx(q)}]})
+    if city.strip():
+        conditions.append({"$or": [{"city": rx(city)}, {"state": rx(city)}]})
+    if type:
+        conditions.append({"type": type})
+    rows = []
+    async for j in db.jobs.find({"$and": conditions}).sort("_id", -1).limit(30):
+        row = job_out(j)
+        row["description"] = row["description"][:160]
+        rows.append(row)
+    return rows
+
+
+@app.get("/jobs/{jid}")
+async def get_job(jid: str):
+    job = await db.jobs.find_one({"_id": oid(jid)})
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return job_out(job)
+
+
+@app.post("/jobs/{jid}/apply")
+async def apply_for_job(jid: str, data: Apply, user=Depends(current_user)):
+    job = await db.jobs.find_one({"_id": oid(jid)})
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job["status"] != "open":
+        raise HTTPException(409, "This job is closed")
+    if await db.companies.find_one({"_id": job["company"], "members": {
+            "$elemMatch": {"user": user["_id"], "status": "active"}}}):
+        raise HTTPException(409, "You already belong to this company")
+    p = user.get("profile", {})
+    snapshot = {"username": user["username"], "full_name": p.get("full_name", ""),
+                "headline": p.get("headline", ""), "bio": p.get("bio", ""),
+                "skills": p.get("skills", ""), "location": p.get("location", ""),
+                "photo": user.get("photo"),
+                "cv": user.get("cv", {"experience": [], "education": []})}
+    if data.share_contact:
+        snapshot["phone"] = p.get("phone", "")
+        snapshot["email"] = user["email"]
+    try:
+        await db.applications.insert_one({
+            "job": job["_id"], "company": job["company"], "job_title": job["title"],
+            "company_name": job["company_name"], "applicant": user["_id"],
+            "message": data.message, "status": "new", "created": datetime.now(timezone.utc),
+            "snapshot": snapshot})
+    except DuplicateKeyError:
+        raise HTTPException(409, "You have already applied for this job")
+    owner = await db.companies.find_one({"_id": job["company"]}, {"owner": 1})
+    if owner:
+        await notify(owner["owner"], f"{display_name(user)} applied for {job['title']}",
+                     f"/company/{job['company']}/jobs/{job['_id']}")
+    return {"ok": True}
+
+
+@app.get("/applications/mine")
+async def my_applications(user=Depends(current_user)):
+    docs = db.applications.find({"applicant": user["_id"]}, {"snapshot": 0}).sort("_id", -1).limit(100)
+    return [{"id": str(a["_id"]), "job_id": str(a["job"]), "job_title": a["job_title"],
+             "company_name": a["company_name"], "status": a["status"],
+             "created": a["created"].isoformat()} async for a in docs]
+
+
+@app.delete("/applications/{aid}")
+async def withdraw_application(aid: str, user=Depends(current_user)):
+    a = await db.applications.find_one({"_id": oid(aid), "applicant": user["_id"]})
+    if not a:
+        raise HTTPException(404, "Application not found")
+    if a["status"] == "hired":
+        raise HTTPException(409, "You were hired for this job, so it cannot be withdrawn")
+    await db.applications.delete_one({"_id": a["_id"]})
+    return {"ok": True}
+
+
+@app.get("/jobs/{jid}/applications")
+async def job_applications(jid: str, user=Depends(current_user)):
+    job, _ = await admin_job(jid, user)
+    docs = db.applications.find({"job": job["_id"]}).sort("_id", -1).limit(200)
+    return [{"id": str(a["_id"]), "message": a["message"], "status": a["status"],
+             "created": a["created"].isoformat(), "applicant": a["snapshot"]} async for a in docs]
+
+
+@app.post("/applications/{aid}/status")
+async def set_application_status(aid: str, data: AppStatus, user=Depends(current_user)):
+    a, _ = await admin_application(aid, user)
+    if a["status"] == "hired":
+        raise HTTPException(409, "This person is already hired")
+    await db.applications.update_one({"_id": a["_id"]}, {"$set": {"status": data.status}})
+    if data.status != "new":
+        label = "shortlisted" if data.status == "shortlisted" else "not selected"
+        await notify(a["applicant"], f"Your application for {a['job_title']}: {label}", "/applications")
+    return {"ok": True}
+
+
+@app.post("/applications/{aid}/hire")
+async def hire_applicant(aid: str, user=Depends(current_user)):
+    a, company = await admin_application(aid, user)
+    if a["status"] == "hired":
+        raise HTTPException(409, "This person is already hired")
+    already = any(m["user"] == a["applicant"] for m in company["members"])
+    if not already:
+        if len(company["members"]) >= 50:
+            raise HTTPException(409, "A company can have up to 50 members")
+        person = await db.users.find_one({"_id": a["applicant"]})
+        if not person:
+            raise HTTPException(404, "This person no longer has an account")
+        await db.companies.update_one({"_id": company["_id"]}, {"$push": {"members": {
+            "user": person["_id"], "username": person["username"], "status": "invited"}}})
+    await db.applications.update_one({"_id": a["_id"]}, {"$set": {"status": "hired"}})
+    await notify(a["applicant"], f"You were hired for {a['job_title']} at {a['company_name']}. Accept your invitation.", "/company")
+    return {"invited": not already}
+
+
+# ---------- Notifications ----------
+import asyncio
+import json
+import logging
+from datetime import timedelta
+
+import httpx
+
+_background: set = set()
+
+
+async def notify(user_id, text, link):
+    try:
+        await db.notifications.insert_one({"user": user_id, "text": text[:200], "link": link,
+                                           "read": False, "created": datetime.now(timezone.utc)})
+        task = asyncio.create_task(send_push(user_id, "Officials", text[:200], link))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+    except Exception:
+        logging.exception("Could not save a notification")
+
+
+@app.get("/notifications")
+async def list_notifications(user=Depends(current_user)):
+    docs = db.notifications.find({"user": user["_id"]}).sort("_id", -1).limit(50)
+    return [{"id": str(n["_id"]), "text": n["text"], "link": n["link"], "read": n["read"],
+             "created": n["created"].isoformat()} async for n in docs]
+
+
+@app.post("/notifications/read-all")
+async def read_all_notifications(user=Depends(current_user)):
+    await db.notifications.update_many({"user": user["_id"], "read": False}, {"$set": {"read": True}})
+    return {"ok": True}
+
+
+@app.get("/notifications/count")
+async def unread_counts(user=Depends(current_user)):
+    unread_messages = 0
+    async for c in db.conversations.find({"members": user["_id"]}, {"unread": 1}):
+        unread_messages += c.get("unread", {}).get(str(user["_id"]), 0)
+    return {"notifications": await db.notifications.count_documents({"user": user["_id"], "read": False}),
+            "messages": unread_messages}
+
+
+# ---------- Messages ----------
+class MessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class NewConversation(BaseModel):
+    username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class BlockIn(BaseModel):
+    block: bool
+
+
+def pair_key(a, b):
+    return ":".join(sorted([str(a), str(b)]))
+
+
+async def get_or_create_conversation(user, partner, business=None):
+    key = pair_key(user["_id"], partner["_id"])
+    conv = await db.conversations.find_one({"key": key})
+    if conv:
+        if conv.get("blocked_by"):
+            raise HTTPException(403, "You cannot message this person")
+        if business and not conv.get("business"):
+            await db.conversations.update_one({"_id": conv["_id"]}, {"$set": {"business": business}})
+            conv["business"] = business
+        return conv
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    if await db.conversations.count_documents({"started_by": user["_id"], "created": {"$gt": since}}) >= 20:
+        raise HTTPException(429, "You have started many conversations today. Try again tomorrow.")
+    now = datetime.now(timezone.utc)
+    doc = {"key": key, "members": [user["_id"], partner["_id"]], "started_by": user["_id"],
+           "created": now, "last_message": "", "last_at": now, "unread": {}, "blocked_by": []}
+    if business:
+        doc["business"] = business
+    try:
+        result = await db.conversations.insert_one(doc)
+    except DuplicateKeyError:
+        return await db.conversations.find_one({"key": key})
+    doc["_id"] = result.inserted_id
+    return doc
+
+
+async def post_message(conv, user, text):
+    if conv.get("blocked_by"):
+        raise HTTPException(403, "You cannot send messages in this conversation")
+    other = next(m for m in conv["members"] if m != user["_id"])
+    now = datetime.now(timezone.utc)
+    await db.messages.insert_one({"conv": conv["_id"], "from": user["_id"], "text": text, "created": now})
+    await db.conversations.update_one({"_id": conv["_id"]}, {
+        "$set": {"last_message": text[:80], "last_at": now}, "$inc": {f"unread.{other}": 1}})
+
+
+def conv_title(conv, user, partner_name):
+    biz = conv.get("business")
+    if biz and biz["owner"] != user["_id"]:
+        return biz["name"]
+    if biz:
+        return f"{partner_name} (about {biz['name']})"
+    return partner_name
+
+
+async def my_conversation(cid: str, user):
+    conv = await db.conversations.find_one({"_id": oid(cid), "members": user["_id"]})
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    return conv
+
+
+async def partner_name(conv, user):
+    pid = next(m for m in conv["members"] if m != user["_id"])
+    p = await db.users.find_one({"_id": pid})
+    return display_name(p) if p else "Deleted user"
+
+
+@app.post("/conversations")
+async def start_conversation(data: NewConversation, user=Depends(current_user)):
+    partner = await db.users.find_one({"username": data.username})
+    if not partner:
+        raise HTTPException(404, "No one has that username")
+    if partner["_id"] == user["_id"]:
+        raise HTTPException(422, "You cannot message yourself")
+    conv = await get_or_create_conversation(user, partner)
+    await post_message(conv, user, data.text)
+    return {"id": str(conv["_id"])}
+
+
+@app.post("/b/{slug}/message")
+async def message_business(slug: str, data: MessageIn, user=Depends(current_user)):
+    biz = await db.businesses.find_one({"slug": slug}, {"owner": 1, "name": 1})
+    if not biz:
+        raise HTTPException(404, "No such page")
+    if biz["owner"] == user["_id"]:
+        raise HTTPException(422, "This is your own page")
+    owner = await db.users.find_one({"_id": biz["owner"]})
+    conv = await get_or_create_conversation(
+        user, owner, {"slug": slug, "name": biz["name"], "owner": owner["_id"]})
+    await post_message(conv, user, data.text)
+    return {"id": str(conv["_id"])}
+
+
+@app.get("/conversations")
+async def list_conversations(user=Depends(current_user)):
+    convs = [c async for c in db.conversations.find(
+        {"members": user["_id"], "last_message": {"$ne": ""}}).sort("last_at", -1).limit(100)]
+    others = [next(m for m in c["members"] if m != user["_id"]) for c in convs]
+    names = {u["_id"]: display_name(u) async for u in db.users.find({"_id": {"$in": others}})}
+    return [{"id": str(c["_id"]), "title": conv_title(c, user, names.get(o, "Deleted user")),
+             "last_message": c["last_message"], "last_at": c["last_at"].isoformat(),
+             "unread": c.get("unread", {}).get(str(user["_id"]), 0)} for c, o in zip(convs, others)]
+
+
+@app.get("/conversations/{cid}")
+async def get_conversation(cid: str, after: str = Query("", max_length=24), user=Depends(current_user)):
+    conv = await my_conversation(cid, user)
+    flt = {"conv": conv["_id"]}
+    if after:
+        flt["_id"] = {"$gt": oid(after)}
+    rows = [m async for m in db.messages.find(flt).sort("_id", -1).limit(100)]
+    rows.reverse()
+    await db.conversations.update_one({"_id": conv["_id"]}, {"$set": {f"unread.{user['_id']}": 0}})
+    return {"title": conv_title(conv, user, await partner_name(conv, user)),
+            "blocked": bool(conv.get("blocked_by")), "i_blocked": user["_id"] in conv.get("blocked_by", []),
+            "messages": [{"id": str(m["_id"]), "mine": m["from"] == user["_id"], "text": m["text"],
+                          "created": m["created"].isoformat()} for m in rows]}
+
+
+@app.post("/conversations/{cid}/messages")
+async def send_message(cid: str, data: MessageIn, user=Depends(current_user)):
+    conv = await my_conversation(cid, user)
+    await post_message(conv, user, data.text)
+    return {"ok": True}
+
+
+@app.post("/conversations/{cid}/block")
+async def block_conversation(cid: str, data: BlockIn, user=Depends(current_user)):
+    conv = await my_conversation(cid, user)
+    op = {"$addToSet": {"blocked_by": user["_id"]}} if data.block else {"$pull": {"blocked_by": user["_id"]}}
+    await db.conversations.update_one({"_id": conv["_id"]}, op)
+    return {"ok": True}
+
+
+# ---------- Push notifications (Firebase Cloud Messaging) ----------
+FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+_fcm = None
+
+
+def fcm_credentials():
+    """Returns (credentials, project_id), or None when Firebase is not set up."""
+    global _fcm
+    raw = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON")
+    if not raw:
+        return None
+    if _fcm is None:
+        from google.oauth2 import service_account
+        info = json.loads(raw)
+        _fcm = (service_account.Credentials.from_service_account_info(info, scopes=[FCM_SCOPE]),
+                info["project_id"])
+    return _fcm
+
+
+def fcm_access_token() -> str:
+    from google.auth.transport.requests import Request
+    creds, _ = fcm_credentials()
+    if not creds.valid:
+        creds.refresh(Request())
+    return creds.token
+
+
+async def send_push(user_id, title: str, body: str, link: str):
+    try:
+        if not fcm_credentials():
+            return
+        # Real Firebase tokens contain a colon. Raw iOS tokens do not, see MOBILE.md.
+        devices = [d async for d in db.devices.find({"user": user_id}) if ":" in d["token"]]
+        if not devices:
+            return
+        access = await asyncio.to_thread(fcm_access_token)
+        project = fcm_credentials()[1]
+        async with httpx.AsyncClient(timeout=10) as client:
+            for d in devices:
+                r = await client.post(
+                    f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+                    headers={"Authorization": f"Bearer {access}"},
+                    json={"message": {"token": d["token"],
+                                      "notification": {"title": title, "body": body},
+                                      "data": {"link": link}}})
+                if r.status_code == 404 or "UNREGISTERED" in r.text:
+                    await db.devices.delete_one({"token": d["token"]})
+                elif r.status_code >= 400:
+                    logging.warning("Push failed (%s): %s", r.status_code, r.text[:200])
+    except Exception:
+        logging.exception("Could not send a push notification")
+
+
+class Device(BaseModel):
+    token: str = Field(min_length=20, max_length=4096)
+    platform: str = Field(pattern="^(android|ios)$")
+
+
+class DeviceRemove(BaseModel):
+    token: str = Field(min_length=20, max_length=4096)
+
+
+@app.post("/devices")
+async def register_device(data: Device, user=Depends(current_user)):
+    await db.devices.update_one(
+        {"token": data.token},
+        {"$set": {"user": user["_id"], "platform": data.platform, "updated": datetime.now(timezone.utc)}},
+        upsert=True)
+    extra = [d["_id"] async for d in db.devices.find({"user": user["_id"]}).sort("updated", -1).skip(10)]
+    if extra:
+        await db.devices.delete_many({"_id": {"$in": extra}})
+    return {"ok": True}
+
+
+@app.post("/devices/remove")
+async def remove_device(data: DeviceRemove, user=Depends(current_user)):
+    await db.devices.delete_one({"token": data.token, "user": user["_id"]})
+    return {"ok": True}

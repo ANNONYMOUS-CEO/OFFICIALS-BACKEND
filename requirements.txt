@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+motor
+pydantic[email]
+PyJWT
+bcrypt
+python-dotenv
+httpx
+google-auth
+requests
