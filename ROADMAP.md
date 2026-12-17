@@ -20,7 +20,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 5 | Company profile (Nigerian style) and document vault with expiry reminders | Done. Expiry reminders appear when admin or HR open the documents (no background scheduler yet) |
 | 6 | Staff: permissions, directory, org chart, ID cards with QR verify and revoke, bulk cards | Done. Roles stay admin, HR, approver, member (no finer permission matrix yet) |
 | 7 | Branded document packs: search, then cover page, contents, letterhead, stamp in one PDF | Done. Companies only so far; PDF is made in the browser and includes the stamp for members |
-| 8 | Business upgrades: map, quotes, invoices, booking requests, followers' announcements | To do |
+| 8 | Business upgrades: map, quotes, invoices, booking requests, followers' announcements | Done. Map and near-me search already existed from earlier steps, so this step added followers, news, booking day, quotes and invoices |
 | 9 | Communication: announcements with read receipts, memos, minutes, channels, meetings | To do |
 | 10 | Personal upgrades: portfolio, personal vault | To do |
 | 11 | Member and Partner spaces | To do |

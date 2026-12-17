@@ -61,6 +61,10 @@ async def indexes():
     await db.designs.create_index([("space", 1), ("updated", -1)])
     await db.company_docs.create_index([("company", 1), ("created", -1)])
     await db.company_staff.create_index([("company", 1), ("user", 1)])
+    await db.follows.create_index([("slug", 1), ("user", 1)])
+    await db.announcements.create_index([("slug", 1), ("at", -1)])
+    await db.biz_docs.create_index([("slug", 1), ("created", -1)])
+    await db.biz_docs.create_index("request")
     await db.id_cards.create_index("token", unique=True)
     await db.id_cards.create_index([("company", 1), ("user", 1)])
     await db.companies.create_index("profile.slug")
@@ -560,6 +564,8 @@ async def delete_business(slug: str, user=Depends(current_user)):
     await db.requests.delete_many({"slug": slug})
     await db.trust_requests.delete_many({"kind": "b", "ref": slug})
     await db.designs.delete_many({"space": f"business:{slug}"})
+    for coll in ("follows", "announcements", "biz_docs"):
+        await db[coll].delete_many({"slug": slug})
     await db.brands.delete_many({"space": f"business:{slug}"})
     await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
@@ -1738,6 +1744,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.designs.delete_many({"space": {"$in": [f"business:{x}" for x in slugs]}})
         await db.brands.delete_many({"space": {"$in": [f"business:{x}" for x in slugs]}})
         await db.requests.delete_many({"slug": {"$in": slugs}})
+        for coll in ("follows", "announcements", "biz_docs"):
+            await db[coll].delete_many({"slug": {"$in": slugs}})
         await db.trust_requests.delete_many({"kind": "b", "ref": {"$in": slugs}})
         await db.businesses.delete_many({"owner": uid})
     # companies they own, with their jobs, applications and letters
@@ -1757,6 +1765,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
     await db.company_staff.delete_many({"user": uid})
+    await db.follows.delete_many({"user": uid})
     await db.id_cards.delete_many({"user": uid})
     # reviews they wrote (and the averages they were part of)
     written = [r["slug"] async for r in db.reviews.find({"user": uid}, {"slug": 1})]
@@ -2120,3 +2129,7 @@ app.include_router(company_router)
 # ---------- Staff directory and ID cards (code in staff.py) ----------
 from staff import router as staff_router  # noqa: E402
 app.include_router(staff_router)
+
+# ---------- Followers, announcements, quotes and invoices (code in bizplus.py) ----------
+from bizplus import router as bizplus_router  # noqa: E402
+app.include_router(bizplus_router)

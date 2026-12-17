@@ -177,10 +177,24 @@ async def revoke(data: Revoke, admin=Depends(M.admin_user)):
 # ---------- work requests ----------
 class RequestIn(BaseModel):
     text: str = Field(min_length=5, max_length=500)
+    when: str | None = None            # day the customer would like the work or visit, like 2026-12-31
+
+    @field_validator("when")
+    @classmethod
+    def _when(cls, v):
+        if v in (None, ""):
+            return None
+        try:
+            d = datetime.fromisoformat(v).date()
+        except ValueError:
+            raise ValueError("Use a date like 2026-12-31")
+        if d < now().date():
+            raise ValueError("Pick a day that is not in the past")
+        return d.isoformat()
 
 
 def _row(r, viewer_is_owner: bool, names=None):
-    return {"id": str(r["_id"]), "slug": r["slug"], "business": r.get("business", ""), "text": r["text"], "status": r["status"],
+    return {"id": str(r["_id"]), "slug": r["slug"], "business": r.get("business", ""), "text": r["text"], "when": r.get("when"), "status": r["status"],
             "at": r["at"].isoformat(), "done_at": r["done_at"].isoformat() if r.get("done_at") else None,
             "customer": (names or {}).get(r["customer"], "") if viewer_is_owner else None}
 
@@ -196,7 +210,7 @@ async def request_work(slug: str, data: RequestIn, user=Depends(M.current_user))
     if await M.db.requests.count_documents({"slug": slug, "customer": user["_id"], "status": {"$in": ["pending", "accepted"]}}) >= 3:
         raise HTTPException(409, "You already have open requests with this business")
     res = await M.db.requests.insert_one({"slug": slug, "business": biz["name"], "owner": biz["owner"], "customer": user["_id"],
-                                          "text": data.text.strip(), "status": "pending", "at": now()})
+                                          "text": data.text.strip(), "when": data.when, "status": "pending", "at": now()})
     await M.notify(biz["owner"], f"New request on {biz['name']}", f"/business/{slug}")
     return {"id": str(res.inserted_id)}
 
