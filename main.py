@@ -43,6 +43,7 @@ async def indexes():
     await db.saves.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
     await db.users.create_index([("profile.listed", 1)])
     await db.resets.create_index("expires", expireAfterSeconds=0)
+    await db.limits.create_index("expires", expireAfterSeconds=0)
     await db.resets.create_index("hash", unique=True)
 
 
@@ -72,12 +73,12 @@ class Profile(BaseModel):
     listed: bool = False  # opt in to appear in the public feed
 
 
-# ---------- Rate limits (per server, in memory; they reset when the server restarts) ----------
-import time
+# ---------- Rate limits (counted in MongoDB so they are shared and survive restarts) ----------
 from collections import defaultdict, deque
 from fastapi import Request
+from pymongo import ReturnDocument
 
-_hits = defaultdict(deque)
+_hits = defaultdict(deque)  # only used if the database cannot be reached
 
 
 def limit(name: str, count: int, seconds: int):
@@ -85,16 +86,25 @@ def limit(name: str, count: int, seconds: int):
         # Render adds the real address at the end of X-Forwarded-For, so that is the one to trust.
         fwd = request.headers.get("x-forwarded-for", "")
         ip = fwd.split(",")[-1].strip() or (request.client.host if request.client else "unknown")
-        q = _hits[(name, ip)]
-        now = time.monotonic()
-        while q and now - q[0] > seconds:
-            q.popleft()
-        if len(q) >= count:
+        try:
+            window = int(time.time() // seconds)
+            doc = await db.limits.find_one_and_update(
+                {"_id": f"{name}:{ip}:{window}"},
+                {"$inc": {"n": 1}, "$setOnInsert": {"expires": datetime.now(timezone.utc) + timedelta(seconds=seconds * 2)}},
+                upsert=True, return_document=ReturnDocument.AFTER)
+            used = doc["n"]
+        except Exception:
+            q = _hits[(name, ip)]
+            now = time.monotonic()
+            while q and now - q[0] > seconds:
+                q.popleft()
+            q.append(now)
+            used = len(q)
+            if len(_hits) > 20000:
+                for k in [k for k, v in _hits.items() if not v or now - v[-1] > seconds][:5000]:
+                    _hits.pop(k, None)
+        if used > count:
             raise HTTPException(429, "Too many tries. Please wait a few minutes and try again.")
-        q.append(now)
-        if len(_hits) > 20000:  # keep memory small
-            for k in [k for k, v in _hits.items() if not v or now - v[-1] > seconds][:5000]:
-                _hits.pop(k, None)
     return Depends(check)
 
 
@@ -365,8 +375,10 @@ class Photo(BaseModel):
 
 @app.put("/me/photo")
 async def save_photo(data: Photo, user=Depends(current_user)):
-    if not data.data.startswith("data:image/jpeg;base64,"):
-        raise HTTPException(422, "Use a JPEG photo")
+    try:
+        real_image(data.data, "data:image/jpeg;base64,", b"\xff\xd8\xff", "JPEG")
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     stored = await store_image(data.data, f"officials/u/{user['_id']}")
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"photo": stored}})
     return {"ok": True, "photo": stored}
@@ -388,10 +400,27 @@ JPEG = "data:image/jpeg;base64,"
 HANDLE = r"^[A-Za-z0-9._]{0,40}$"
 
 
-def jpeg_only(v):
-    if v and not (v.startswith(JPEG) or is_our_url(v)):
-        raise ValueError("Use JPEG photos")
+def real_image(v: str, prefix: str, magic: bytes, what: str):
+    """The text must start with the right data-URL header AND decode to a file that really is that image type."""
+    import base64
+    import binascii
+    if not v.startswith(prefix):
+        raise ValueError(f"Use a {what} image")
+    try:
+        raw = base64.b64decode(v[len(prefix):], validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(f"That is not a valid {what} image")
+    if not raw.startswith(magic):
+        raise ValueError(f"That is not a valid {what} image")
     return v
+
+
+def jpeg_only(v):
+    if not v or is_our_url(v):
+        return v
+    if v.startswith("https://"):
+        raise ValueError("Use JPEG photos")
+    return real_image(v, JPEG, b"\xff\xd8\xff", "JPEG")
 
 
 class Item(BaseModel):
@@ -670,9 +699,7 @@ class PngImage(BaseModel):
     @field_validator("data")
     @classmethod
     def _png(cls, v):
-        if not v.startswith(PNG):
-            raise ValueError("Use a PNG image")
-        return v
+        return real_image(v, PNG, b"\x89PNG\r\n\x1a\n", "PNG")
 
 
 @app.get("/me/signature")
