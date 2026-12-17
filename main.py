@@ -62,6 +62,8 @@ async def indexes():
     await db.company_docs.create_index([("company", 1), ("created", -1)])
     await db.company_staff.create_index([("company", 1), ("user", 1)])
     await db.follows.create_index([("slug", 1), ("user", 1)])
+    await db.portfolio.create_index([("user", 1), ("created", -1)])
+    await db.personal_docs.create_index([("user", 1), ("created", -1)])
     await db.company_posts.create_index([("company", 1), ("created", -1)])
     await db.post_reads.create_index([("post", 1), ("user", 1)])
     await db.company_channels.create_index([("company", 1), ("created", 1)])
@@ -1775,6 +1777,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
     await db.company_staff.delete_many({"user": uid})
     await db.follows.delete_many({"user": uid})
+    await db.portfolio.delete_many({"user": uid})
+    await db.personal_docs.delete_many({"user": uid})
     await db.id_cards.delete_many({"user": uid})
     # reviews they wrote (and the averages they were part of)
     written = [r["slug"] async for r in db.reviews.find({"user": uid}, {"slug": 1})]
@@ -1796,6 +1800,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     await db.letters.delete_many({"owner": uid})
     await db.users.delete_one({"_id": uid})
     await drop_images([f"officials/u/{uid}"])
+    await drop_images(prefix=f"officials/portfolio/{uid}")
     for slug in slugs:
         await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
@@ -2146,3 +2151,7 @@ app.include_router(bizplus_router)
 # ---------- Company announcements, channels and meetings (code in comms.py) ----------
 from comms import router as comms_router  # noqa: E402
 app.include_router(comms_router)
+
+# ---------- Portfolio and personal vault (code in personal.py) ----------
+from personal import router as personal_router  # noqa: E402
+app.include_router(personal_router)
