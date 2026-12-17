@@ -123,10 +123,11 @@ async def register(data: Register):
     try:
         result = await db.users.insert_one({
             "email": data.email.lower(), "username": data.username,
-            "password": hashed, "account_type": data.account_type,
+            "password": hashed, "account_type": data.account_type, "email_verified": False,
             "profile": {"full_name": data.full_name.strip()} if data.full_name.strip() else {}})
     except DuplicateKeyError:
         raise HTTPException(409, "That email or username is already taken")
+    await issue_verification(result.inserted_id, data.email.lower(), data.username)
     return token(result.inserted_id)
 
 
@@ -141,7 +142,8 @@ async def login(data: Login):
 @app.get("/me")
 async def me(user=Depends(current_user)):
     return {"username": user["username"], "profile": user["profile"],
-            "photo": user.get("photo"), "account_type": user.get("account_type", "individual")}
+            "photo": user.get("photo"), "account_type": user.get("account_type", "individual"),
+            "email_verified": bool(user.get("email_verified")), "verification_required": mail_enabled()}
 
 
 @app.put("/me")
@@ -332,6 +334,7 @@ def km_between(lat1, lng1, lat2, lng2):
 
 @app.post("/businesses")
 async def create_business(data: NewBusiness, user=Depends(current_user)):
+    require_verified(user)
     if await db.businesses.count_documents({"owner": user["_id"]}) >= 5:
         raise HTTPException(409, "You can have up to 5 business pages")
     try:
@@ -1086,6 +1089,7 @@ async def partner_name(conv, user):
 
 @app.post("/conversations")
 async def start_conversation(data: NewConversation, user=Depends(current_user)):
+    require_verified(user)
     partner = await db.users.find_one({"username": data.username})
     if not partner:
         raise HTTPException(404, "No one has that username")
@@ -1314,6 +1318,8 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
     if kind in ("all", "person"):
         flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}}
+        if mail_enabled():
+            flt["email_verified"] = True  # people only show in the feed once their email is confirmed
         if words:
             flt = {"$and": [flt, any_word(["profile.full_name", "profile.headline", "profile.bio",
                                            "profile.skills", "username"])]}
@@ -1486,7 +1492,8 @@ async def reset_password(data: ResetIn):
         raise HTTPException(400, "This link has expired or was already used. Ask for a new one.")
     hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
     await db.users.update_one({"_id": row["user"]},
-                              {"$set": {"password": hashed, "pw_changed": int(datetime.now(timezone.utc).timestamp())}})
+                              {"$set": {"password": hashed, "email_verified": True,  # they just proved they own the inbox
+                                       "pw_changed": int(datetime.now(timezone.utc).timestamp())}})
     await db.resets.delete_many({"user": row["user"]})
     return {"ok": True}
 
@@ -1499,3 +1506,45 @@ async def change_password(data: ChangePassword, user=Depends(current_user)):
     now = int(datetime.now(timezone.utc).timestamp())
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"password": hashed, "pw_changed": now}})
     return token(user["_id"])  # other devices must sign in again; this one keeps going
+
+
+# ---------- Email verification ----------
+def mail_enabled() -> bool:
+    return bool(os.getenv("RESEND_API_KEY") and os.getenv("MAIL_FROM"))
+
+
+def require_verified(user):
+    """Only enforced when we can actually send the email, so nobody is locked out before mail is set up."""
+    if mail_enabled() and not user.get("email_verified"):
+        raise HTTPException(403, "Please confirm your email first. We sent you a link. You can ask for a new one on your account page.")
+
+
+class VerifyIn(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+
+
+async def issue_verification(user_id, email: str, username: str):
+    raw = secrets.token_urlsafe(32)
+    await db.verifications.delete_many({"user": user_id})
+    await db.verifications.insert_one({"user": user_id, "hash": hash_reset_token(raw),
+                                       "expires": datetime.now(timezone.utc) + timedelta(hours=24)})
+    link = f"{os.environ['FRONTEND_URL'].rstrip('/')}/confirm-email?token={raw}"
+    await send_email(email, "Confirm your email for Officials",
+                     f"Welcome to Officials, {username}.\n\nPlease confirm your email by opening this link within 24 hours:\n\n{link}\n\n"
+                     "If you did not create this account, ignore this email.\n\nOfficials")
+
+
+@app.post("/email/verify", dependencies=[limit("verify-email", 20, 3600)])
+async def verify_email(data: VerifyIn):
+    row = await db.verifications.find_one_and_delete({"hash": hash_reset_token(data.token)})
+    if not row or aware(row["expires"]) < datetime.now(timezone.utc):
+        raise HTTPException(400, "This link has expired or was already used. Ask for a new one from your account page.")
+    await db.users.update_one({"_id": row["user"]}, {"$set": {"email_verified": True}})
+    return {"ok": True}
+
+
+@app.post("/email/resend", dependencies=[limit("resend-verify", 5, 3600)])
+async def resend_verification(user=Depends(current_user)):
+    if not user.get("email_verified"):
+        await issue_verification(user["_id"], user["email"], user["username"])
+    return {"ok": True}
