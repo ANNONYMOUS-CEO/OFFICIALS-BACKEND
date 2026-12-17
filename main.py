@@ -184,7 +184,7 @@ async def login(data: Login):
 
 @app.get("/me")
 async def me(user=Depends(current_user)):
-    return {"username": user["username"], "profile": user["profile"],
+    return {"username": user["username"], "profile": user["profile"], "is_admin": is_admin(user),
             "photo": user.get("photo"), "account_type": user.get("account_type", "individual"),
             "email_verified": bool(user.get("email_verified")), "verification_required": mail_enabled()}
 
@@ -198,7 +198,7 @@ async def save(data: Profile, user=Depends(current_user)):
 
 @app.get("/u/{username}")
 async def public(username: str):
-    user = await db.users.find_one_and_update({"username": username}, {"$inc": {"views": 1}})
+    user = await db.users.find_one_and_update({"username": username, "hidden": {"$ne": True}}, {"$inc": {"views": 1}})
     if not user:
         raise HTTPException(404, "No such page")
     p = dict(user["profile"])
@@ -506,7 +506,7 @@ async def delete_business(slug: str, user=Depends(current_user)):
 
 @app.get("/b/{slug}")
 async def get_business(slug: str):
-    doc = await db.businesses.find_one_and_update({"slug": slug}, {"$inc": {"views": 1}})
+    doc = await db.businesses.find_one_and_update({"slug": slug, "hidden": {"$ne": True}}, {"$inc": {"views": 1}})
     if not doc:
         raise HTTPException(404, "No such page")
     return public_biz(doc)
@@ -516,8 +516,104 @@ async def get_business(slug: str):
 async def report_business(slug: str, data: Report):
     if not await db.businesses.find_one({"slug": slug}, {"_id": 1}):
         raise HTTPException(404, "No such page")
-    await db.reports.insert_one({"slug": slug, "reason": data.reason,
+    await db.reports.insert_one({"kind": "b", "ref": slug, "reason": data.reason, "status": "open",
                                  "at": datetime.now(timezone.utc)})
+    return {"ok": True}
+
+
+# ---------- Reports and moderation ----------
+TARGETS = {"b": ("businesses", "slug"), "u": ("users", "username"), "jobs": ("jobs", "_id")}
+
+
+def is_admin(user) -> bool:
+    admins = {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
+    return user["email"].lower() in admins
+
+
+async def admin_user(user=Depends(current_user)):
+    if not is_admin(user):
+        raise HTTPException(403, "Admins only")
+    return user
+
+
+def target_filter(kind: str, ref: str):
+    if kind not in TARGETS:
+        raise HTTPException(422, "Unknown kind")
+    coll, field = TARGETS[kind]
+    return db[coll], {field: oid(ref) if field == "_id" else ref}
+
+
+class ReportIn(BaseModel):
+    kind: str = Field(pattern="^(b|u|jobs)$")
+    ref: str = Field(min_length=1, max_length=60)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/reports", dependencies=[limit("reports", 20, 3600)])
+async def create_report(data: ReportIn, user=Depends(current_user)):
+    coll, flt = target_filter(data.kind, data.ref)
+    target = await coll.find_one(flt)
+    if not target:
+        raise HTTPException(404, "Not found")
+    if data.kind == "u" and target["_id"] == user["_id"]:
+        raise HTTPException(422, "You cannot report yourself")
+    if data.kind == "b" and target.get("owner") == user["_id"]:
+        raise HTTPException(422, "You cannot report your own page")
+    await db.reports.update_one(
+        {"kind": data.kind, "ref": data.ref, "by": user["_id"], "status": "open"},
+        {"$setOnInsert": {"reason": data.reason, "at": datetime.now(timezone.utc)}}, upsert=True)
+    return {"ok": True}
+
+
+async def target_title(kind, doc):
+    if kind == "b":
+        return doc["name"]
+    if kind == "u":
+        return (doc.get("profile") or {}).get("full_name") or doc["username"]
+    return f"{doc['title']} ({doc.get('company_name', '')})"
+
+
+@app.get("/admin/reports")
+async def admin_reports(admin=Depends(admin_user)):
+    """Open reports grouped by what was reported, most reported first."""
+    groups = {}
+    async for r in db.reports.find({"status": "open"}).sort("_id", -1).limit(500):
+        key = (r.get("kind", "b"), r.get("ref") or r.get("slug"))
+        g = groups.setdefault(key, {"kind": key[0], "ref": key[1], "count": 0, "reasons": []})
+        g["count"] += 1
+        if len(g["reasons"]) < 5:
+            g["reasons"].append(r["reason"])
+    out = []
+    for g in groups.values():
+        try:
+            coll, flt = target_filter(g["kind"], g["ref"])
+        except HTTPException:
+            continue
+        t = await coll.find_one(flt)
+        if t:
+            out.append({**g, "title": await target_title(g["kind"], t), "hidden": bool(t.get("hidden"))})
+    return sorted(out, key=lambda g: -g["count"])
+
+
+class Decision(BaseModel):
+    kind: str = Field(pattern="^(b|u|jobs)$")
+    ref: str = Field(min_length=1, max_length=60)
+    action: str = Field(pattern="^(dismiss|hide|restore)$")
+
+
+@app.post("/admin/reports/decide")
+async def admin_decide(data: Decision, admin=Depends(admin_user)):
+    coll, flt = target_filter(data.kind, data.ref)
+    target = await coll.find_one(flt)
+    if not target:
+        raise HTTPException(404, "Not found")
+    if data.action == "hide":
+        await coll.update_one({"_id": target["_id"]}, {"$set": {"hidden": True}})
+    elif data.action == "restore":
+        await coll.update_one({"_id": target["_id"]}, {"$unset": {"hidden": ""}})
+    await db.reports.update_many(
+        {"kind": data.kind, "$or": [{"ref": data.ref}, {"slug": data.ref}], "status": "open"},
+        {"$set": {"status": "closed", "decision": data.action, "decided_by": admin["_id"]}})
     return {"ok": True}
 
 
@@ -538,7 +634,8 @@ async def search(q: str = Query("", max_length=60), city: str = Query("", max_le
         conditions.append({"$or": [{"city": rx(city)}, {"state": rx(city)}]})
     if category.strip():
         conditions.append({"category": rx(category)})
-    flt = {"$and": conditions} if conditions else {}
+    conditions.append({"hidden": {"$ne": True}})
+    flt = {"$and": conditions}
     near = lat is not None and lng is not None
     if near:
         flt["location"] = {"$near": {
@@ -984,6 +1081,7 @@ async def search_jobs(q: str = Query("", max_length=60), city: str = Query("", m
         conditions.append({"$or": [{"city": rx(city)}, {"state": rx(city)}]})
     if type:
         conditions.append({"type": type})
+    conditions.append({"hidden": {"$ne": True}})
     rows = []
     async for j in db.jobs.find({"$and": conditions}).sort("_id", -1).limit(30):
         row = job_out(j)
@@ -994,7 +1092,7 @@ async def search_jobs(q: str = Query("", max_length=60), city: str = Query("", m
 
 @app.get("/jobs/{jid}")
 async def get_job(jid: str):
-    job = await db.jobs.find_one_and_update({"_id": oid(jid)}, {"$inc": {"views": 1}})
+    job = await db.jobs.find_one_and_update({"_id": oid(jid), "hidden": {"$ne": True}}, {"$inc": {"views": 1}})
     if not job:
         raise HTTPException(404, "Job not found")
     return job_out(job)
@@ -1431,6 +1529,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
     items = []
     if kind in ("all", "business"):
         flt = any_word(["name", "category", "description", "city", "state", "items.title"]) if words else {}
+        flt = {"$and": [flt, {"hidden": {"$ne": True}}]}
         async for d in db.businesses.find(flt).sort("_id", -1).limit(300):
             place = ", ".join(x for x in (d.get("city"), d.get("state")) if x)
             hay = " ".join([d.get("name", ""), d.get("category", ""), d.get("description", ""), place,
@@ -1446,7 +1545,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    feed_image(d.get("logo"), f"/img/b/{d['slug']}"),
                                    d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
     if kind in ("all", "person"):
-        flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}}
+        flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}, "hidden": {"$ne": True}}
         if mail_enabled():
             flt["email_verified"] = True  # people only show in the feed once their email is confirmed
         if words:
@@ -1465,7 +1564,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    feed_image(u.get("photo"), f"/img/u/{u['username']}"),
                                    u["_id"].generation_time, u.get("views"), u.get("likes"), sc))
     if kind in ("all", "job"):
-        flt = {"status": "open"}
+        flt = {"status": "open", "hidden": {"$ne": True}}
         if words:
             flt = {"$and": [flt, any_word(["title", "description", "company_name", "city", "state"])]}
         async for j in db.jobs.find(flt).sort("_id", -1).limit(300):
@@ -1586,14 +1685,14 @@ def clip(text, n=200):
 async def preview(kind: str, ref: str):
     """Public, tiny, and it does not count as a page view. Only what the public page already shows."""
     if kind == "b":
-        d = await db.businesses.find_one({"slug": ref})
+        d = await db.businesses.find_one({"slug": ref, "hidden": {"$ne": True}})
         if not d:
             raise HTTPException(404, "No such page")
         sub = " · ".join(x for x in (d.get("category"), d.get("city")) if x)
         return {"title": d["name"], "description": clip(d.get("description") or sub or "Business page on Officials"),
                 "image": og_image(d.get("logo"), f"/img/b/{ref}")}
     if kind == "u":
-        u = await db.users.find_one({"username": ref})
+        u = await db.users.find_one({"username": ref, "hidden": {"$ne": True}})
         if not u:
             raise HTTPException(404, "No such page")
         p = u.get("profile", {})
@@ -1601,7 +1700,7 @@ async def preview(kind: str, ref: str):
                 "description": clip(p.get("headline") or p.get("bio") or "Profile on Officials"),
                 "image": og_image(u.get("photo"), f"/img/u/{ref}")}
     if kind == "jobs":
-        j = await db.jobs.find_one({"_id": oid(ref)})
+        j = await db.jobs.find_one({"_id": oid(ref), "hidden": {"$ne": True}})
         if not j or j.get("status") != "open":
             raise HTTPException(404, "Job not found")
         where = ", ".join(x for x in (j.get("city"), j.get("state")) if x)
