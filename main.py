@@ -59,6 +59,8 @@ async def indexes():
     await db.requests.create_index([("slug", 1), ("status", 1)])
     await db.requests.create_index([("customer", 1), ("at", -1)])
     await db.designs.create_index([("space", 1), ("updated", -1)])
+    await db.company_docs.create_index([("company", 1), ("created", -1)])
+    await db.companies.create_index("profile.slug")
     await db.brands.create_index("space")
 
 
@@ -1744,6 +1746,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.company_letters.delete_many({"company": c["_id"]})
         await db.trust_requests.delete_many({"kind": "c", "ref": str(c["_id"])})
         await db.designs.delete_many({"space": f"company:{c['_id']}"})
+        await db.company_docs.delete_many({"company": c["_id"]})
         await db.brands.delete_many({"space": f"company:{c['_id']}"})
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
@@ -2101,3 +2104,7 @@ app.include_router(trust_router)
 # ---------- Studio: brand kit and saved designs (code in studio.py) ----------
 from studio import router as studio_router  # noqa: E402
 app.include_router(studio_router)
+
+# ---------- Company profile and document vault (code in company.py) ----------
+from company import router as company_router  # noqa: E402
+app.include_router(company_router)

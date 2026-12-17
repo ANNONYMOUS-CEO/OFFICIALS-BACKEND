@@ -17,7 +17,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 2 | Spaces: switcher, per-space details, per-space PIN, company PIN rule, activity log | Done |
 | 3 | Trust layer: admin-reviewed verified badge (person, business, company with CAC number and certificate photo), work requests, reviews marked "verified job", jobs-done count | Done. Phone verification is not included because it needs an SMS provider |
 | 4 | Studio editor E1-E2: drag-and-drop editor, data fields, brand kit, templates, multi-page PDF | Done (E3 bulk ID cards moves to step 6) |
-| 5 | Company profile (Nigerian style) and document vault with expiry reminders | To do |
+| 5 | Company profile (Nigerian style) and document vault with expiry reminders | Done. Expiry reminders appear when admin or HR open the documents (no background scheduler yet) |
 | 6 | Staff: permissions, directory, org chart, ID cards with QR verify and revoke, bulk cards | To do |
 | 7 | Branded document packs: search, then cover page, contents, letterhead, stamp in one PDF | To do |
 | 8 | Business upgrades: map, quotes, invoices, booking requests, followers' announcements | To do |
