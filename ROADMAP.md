@@ -26,7 +26,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 11 | Member and Partner spaces | Done (Member = organisation member, Partner = supplier/contractor/client; no PIN for these spaces) |
 | 12 | In-app calls: one-to-one voice and video (WebRTC) | Done. Needs a TURN relay on Render (TURN_URLS, TURN_USERNAME, TURN_CREDENTIAL) for some mobile networks; no group calls, no screen share, rings by polling (about 4 seconds) |
 | 13 | Phones and desktop: Firebase, store builds, real-device tests, Windows installer, Next.js security upgrade | Partly done: Next.js 16 and React 19 upgrade done and tested, microphone permissions added, DEVICE_TESTS.md written. Still needs the owner: Firebase project, Android Studio and Xcode builds, store accounts, real-device tests, Windows installer build |
-| 14 | Legal review of Terms and Privacy, NDPC registration | To do, needs the lawyer |
+| 14 | Legal review of Terms and Privacy, NDPC registration | Brief for counsel written (see the Officials legal brief document). Waiting on the lawyer: rewrite Terms and Privacy, NDPC registration, breach procedure |
 
 ## Code layout
 - `backend/main.py` holds everything built before step 1 (about 2,000 lines). It is left as is, because splitting it all at once risks breaking tested behaviour.
