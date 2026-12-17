@@ -65,6 +65,9 @@ async def indexes():
     await db.portfolio.create_index([("user", 1), ("created", -1)])
     await db.company_links.create_index([("company", 1), ("user", 1), ("type", 1)])
     await db.company_links.create_index("user")
+    await db.calls.create_index([("caller", 1), ("status", 1)])
+    await db.calls.create_index([("callee", 1), ("status", 1)])
+    await db.calls.create_index([("conv", 1), ("_id", -1)])
     await db.personal_docs.create_index([("user", 1), ("created", -1)])
     await db.company_posts.create_index([("company", 1), ("created", -1)])
     await db.post_reads.create_index([("post", 1), ("user", 1)])
@@ -1782,6 +1785,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     await db.follows.delete_many({"user": uid})
     await db.portfolio.delete_many({"user": uid})
     await db.company_links.delete_many({"user": uid})
+    await db.calls.delete_many({"$or": [{"caller": uid}, {"callee": uid}]})
     await db.personal_docs.delete_many({"user": uid})
     await db.id_cards.delete_many({"user": uid})
     # reviews they wrote (and the averages they were part of)
@@ -2163,3 +2167,7 @@ app.include_router(personal_router)
 # ---------- Member and partner spaces (code in links.py) ----------
 from links import router as links_router  # noqa: E402
 app.include_router(links_router)
+
+# ---------- In-app calls (code in calls.py) ----------
+from calls import router as calls_router  # noqa: E402
+app.include_router(calls_router)

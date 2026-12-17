@@ -24,7 +24,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 9 | Communication: announcements with read receipts, memos, minutes, channels, meetings | Done. Chat refreshes every 8 seconds (no live socket); calls are step 12 |
 | 10 | Personal upgrades: portfolio, personal vault | Done. Vault is private to the owner; sharing a vault file with an employer is not built |
 | 11 | Member and Partner spaces | Done (Member = organisation member, Partner = supplier/contractor/client; no PIN for these spaces) |
-| 12 | In-app calls (after real usage) | To do |
+| 12 | In-app calls: one-to-one voice and video (WebRTC) | Done. Needs a TURN relay on Render (TURN_URLS, TURN_USERNAME, TURN_CREDENTIAL) for some mobile networks; no group calls, no screen share, rings by polling (about 4 seconds) |
 | 13 | Phones and desktop: Firebase, store builds, real-device tests, Windows installer, Next.js security upgrade | To do, needs the owner's accounts and devices |
 | 14 | Legal review of Terms and Privacy, NDPC registration | To do, needs the lawyer |
 
@@ -43,6 +43,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 - Render env: `RESEND_API_KEY` (new key), `MAIL_FROM`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `ADMIN_EMAILS`, optional `FIREBASE_SERVICE_ACCOUNT_JSON`. Vercel: `NEXT_PUBLIC_API_URL`.
 - Verify the uase.tech domain in Resend. Rotate the exposed CARSTRIMS keys and make that repo private.
 - Create a Firebase project for Officials. Lawyer review of Terms and Privacy; ask about NDPC registration.
+- For calls on all networks: get a TURN relay (for example a metered.ca or Twilio account, or your own coturn) and set TURN_URLS, TURN_USERNAME, TURN_CREDENTIAL on Render.
 - Test on real phones once step 13 is reached.
 
 ## What is not proven yet
