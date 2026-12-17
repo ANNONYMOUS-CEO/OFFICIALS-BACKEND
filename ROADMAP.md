@@ -1,0 +1,50 @@
+# Officials: what it is, what is done, what is left
+
+This file is the single list of work. Every step is built, tested and pushed on its own, and this file is updated in the same push.
+Research and reasoning behind the plan: the Claude docs "Officials: market research and master structure" and "Officials company workspace: research and blueprint".
+
+## What Officials is
+One login that opens many accounts ("spaces"): Personal, Business, Company, Staff (later Member and Partner).
+Each space has its own screens, its own display details and an optional PIN. People find businesses, professionals and jobs in a public feed;
+companies run letters, staff and documents; Studio makes cards, letterheads, ID cards and documents. A QR code on any printed item opens its live page.
+Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), FastAPI + MongoDB, Cloudinary photos, Resend email.
+
+## Build order and status
+| # | Step | Status |
+|---|------|--------|
+| 0 | Phases 1-10, feed, roles, password reset, email verification, Cloudinary, link previews, reports, saved, hardening, reviews, legal pages, delete account | Done and pushed |
+| 1 | Safety net: tests in the repo, health route, pinned versions, CI | Done. Backend split into modules is done for new code only (see "Code layout") |
+| 2 | Spaces: switcher, per-space details, per-space PIN, company PIN rule, activity log | Done |
+| 3 | Trust layer: verification levels, job record tied to reviews, verified badge | To do |
+| 4 | Studio editor E1-E2: drag-and-drop editor, data fields, brand kit, templates, multi-page PDF | To do |
+| 5 | Company profile (Nigerian style) and document vault with expiry reminders | To do |
+| 6 | Staff: permissions, directory, org chart, ID cards with QR verify and revoke, bulk cards | To do |
+| 7 | Branded document packs: search, then cover page, contents, letterhead, stamp in one PDF | To do |
+| 8 | Business upgrades: map, quotes, invoices, booking requests, followers' announcements | To do |
+| 9 | Communication: announcements with read receipts, memos, minutes, channels, meetings | To do |
+| 10 | Personal upgrades: portfolio, personal vault | To do |
+| 11 | Member and Partner spaces | To do |
+| 12 | In-app calls (after real usage) | To do |
+| 13 | Phones and desktop: Firebase, store builds, real-device tests, Windows installer, Next.js security upgrade | To do, needs the owner's accounts and devices |
+| 14 | Legal review of Terms and Privacy, NDPC registration | To do, needs the lawyer |
+
+## Code layout
+- `backend/main.py` holds everything built before step 1 (about 2,000 lines). It is left as is, because splitting it all at once risks breaking tested behaviour.
+- New backend features go in their own module with an `APIRouter` (for example `backend/spaces.py`) and are included at the end of `main.py`.
+- Old code moves out of `main.py` into modules one area at a time, each move covered by the existing tests.
+- Tests: `backend/tests/` (run `python run_tests.py`), `frontend/tests/` (browser tests, see its README). CI runs the backend tests on every push.
+
+## Rules
+1. No feature starts before its step is reached; unplanned ideas are added to this table first.
+2. Each step ends with tests passing, a push, and this file updated.
+3. Secrets never go in the repos. The owner sets env vars on Render and Vercel.
+
+## Owner's to-do (not code)
+- Render env: `RESEND_API_KEY` (new key), `MAIL_FROM`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `ADMIN_EMAILS`, optional `FIREBASE_SERVICE_ACCOUNT_JSON`. Vercel: `NEXT_PUBLIC_API_URL`.
+- Verify the uase.tech domain in Resend. Rotate the exposed CARSTRIMS keys and make that repo private.
+- Create a Firebase project for Officials. Lawyer review of Terms and Privacy; ask about NDPC registration.
+- Test on real phones once step 13 is reached.
+
+## What is not proven yet
+Everything is tested against mocks (fake database, fake email, fake Cloudinary). Real MongoDB, real email, real Cloudinary, real phones,
+the Windows installer, camera QR scanning, speed under load and screen readers have not been tested.

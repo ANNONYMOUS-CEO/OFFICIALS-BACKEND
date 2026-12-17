@@ -18,6 +18,12 @@ app.add_middleware(CORSMiddleware, allow_origins=[os.environ["FRONTEND_URL"]],
                    allow_methods=["*"], allow_headers=["*"])
 
 
+@app.get("/health")
+async def health():
+    """Cheap check for uptime monitors; also keeps a sleeping Render service awake."""
+    return {"ok": True}
+
+
 @app.on_event("startup")
 async def indexes():
     await db.users.create_index("email", unique=True)
@@ -47,6 +53,7 @@ async def indexes():
     await db.resets.create_index("expires", expireAfterSeconds=0)
     await db.limits.create_index("expires", expireAfterSeconds=0)
     await db.resets.create_index("hash", unique=True)
+    await db.audit.create_index([("user", 1), ("at", -1)])
 
 
 class Register(BaseModel):
@@ -116,7 +123,7 @@ def token(user_id) -> dict:
     return {"token": jwt.encode(claims, SECRET, "HS256")}
 
 
-async def current_user(cred=Depends(HTTPBearer())):
+async def current_user(request: Request, cred=Depends(HTTPBearer())):
     try:
         claims = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])
         user = await db.users.find_one({"_id": ObjectId(claims["sub"])})
@@ -127,6 +134,7 @@ async def current_user(cred=Depends(HTTPBearer())):
         user = None
     if not user:
         raise HTTPException(401, "Log in again")
+    user["_space_token"] = request.headers.get("x-space-token")  # proof that a PIN was entered for a space
     return user
 
 
@@ -511,6 +519,8 @@ async def my_businesses(user=Depends(current_user)):
 
 @app.put("/businesses/{slug}")
 async def update_business(slug: str, data: BusinessIn, user=Depends(current_user)):
+    from spaces import business_gate
+    business_gate(user, slug)
     fields = data.model_dump(mode="json", exclude={"lat", "lng"})
     ops = {"$set": fields}
     fields["logo"] = await store_image(fields.get("logo"), f"officials/b/{slug}/logo")
@@ -529,6 +539,8 @@ async def update_business(slug: str, data: BusinessIn, user=Depends(current_user
 
 @app.delete("/businesses/{slug}")
 async def delete_business(slug: str, user=Depends(current_user)):
+    from spaces import business_gate
+    business_gate(user, slug)
     result = await db.businesses.delete_one({"slug": slug, "owner": user["_id"]})
     if not result.deleted_count:
         raise HTTPException(404, "Page not found")
@@ -744,6 +756,8 @@ async def member_company(cid: str, user):
         "members": {"$elemMatch": {"user": user["_id"], "status": "active"}}})
     if not company:
         raise HTTPException(404, "Company not found")
+    from spaces import company_gate  # PIN rules, see spaces.py
+    company_gate(company, user)
     return company
 
 
@@ -818,12 +832,14 @@ async def my_companies(user=Depends(current_user)):
 @app.get("/companies/{cid}")
 async def get_company(cid: str, user=Depends(current_user)):
     c = await member_company(cid, user)
-    names = {}
-    async for u in db.users.find({"_id": {"$in": [m["user"] for m in c["members"]]}}, {"profile.full_name": 1}):
-        names[u["_id"]] = u.get("profile", {}).get("full_name", "")
+    names, titles = {}, {}
+    async for u in db.users.find({"_id": {"$in": [m["user"] for m in c["members"]]}}, {"profile.full_name": 1, "space_details": 1}):
+        shown = (u.get("space_details") or {}).get(f"company:{cid}") or {}
+        names[u["_id"]] = shown.get("display_name") or u.get("profile", {}).get("full_name", "")
+        titles[u["_id"]] = shown.get("title", "")
     admin = c["owner"] == user["_id"]
     my_role = role_of(c, user)
-    members = [{"username": m["username"], "full_name": names.get(m["user"], ""),
+    members = [{"username": m["username"], "full_name": names.get(m["user"], ""), "title": titles.get(m["user"], ""),
                 "status": m["status"], "owner": m["user"] == c["owner"],
                 "role": "admin" if m["user"] == c["owner"] else m.get("role", "member")}
                for m in c["members"] if my_role in ("admin", "hr") or m["status"] == "active"]
@@ -1719,7 +1735,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.messages.delete_many({"conv": {"$in": conv_ids}})
         await db.conversations.delete_many({"_id": {"$in": conv_ids}})
     await db.applications.delete_many({"applicant": uid})
-    for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications"):
+    for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications", "audit"):
         await db[coll].delete_many({"user": uid})
     await db.reports.delete_many({"by": uid})
     await db.letters.delete_many({"owner": uid})
@@ -2042,3 +2058,8 @@ async def resend_verification(user=Depends(current_user)):
     if not user.get("email_verified"):
         await issue_verification(user["_id"], user["email"], user["username"])
     return {"ok": True}
+
+
+# ---------- Spaces: one login, many accounts (code in spaces.py) ----------
+from spaces import router as spaces_router  # noqa: E402  (must come last: it imports names from this file)
+app.include_router(spaces_router)
