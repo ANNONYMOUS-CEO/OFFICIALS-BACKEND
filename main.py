@@ -39,12 +39,16 @@ async def indexes():
     await db.messages.create_index([("conv", 1), ("_id", 1)])
     await db.devices.create_index("token", unique=True)
     await db.devices.create_index("user")
+    await db.likes.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
+    await db.users.create_index([("profile.listed", 1)])
 
 
 class Register(BaseModel):
     email: EmailStr
     username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
     password: str = Field(min_length=8, max_length=72)
+    account_type: str = Field("individual", pattern="^(individual|business|company)$")
+    full_name: str = Field("", max_length=100)
 
 
 class Login(BaseModel):
@@ -62,6 +66,7 @@ class Profile(BaseModel):
     website: HttpUrl | None = None
     show_location: bool = False
     show_phone: bool = False
+    listed: bool = False  # opt in to appear in the public feed
 
 
 def token(user_id) -> dict:
@@ -86,7 +91,8 @@ async def register(data: Register):
     try:
         result = await db.users.insert_one({
             "email": data.email.lower(), "username": data.username,
-            "password": hashed, "profile": {}})
+            "password": hashed, "account_type": data.account_type,
+            "profile": {"full_name": data.full_name.strip()} if data.full_name.strip() else {}})
     except DuplicateKeyError:
         raise HTTPException(409, "That email or username is already taken")
     return token(result.inserted_id)
@@ -103,7 +109,7 @@ async def login(data: Login):
 @app.get("/me")
 async def me(user=Depends(current_user)):
     return {"username": user["username"], "profile": user["profile"],
-            "photo": user.get("photo")}
+            "photo": user.get("photo"), "account_type": user.get("account_type", "individual")}
 
 
 @app.put("/me")
@@ -115,7 +121,7 @@ async def save(data: Profile, user=Depends(current_user)):
 
 @app.get("/u/{username}")
 async def public(username: str):
-    user = await db.users.find_one({"username": username})
+    user = await db.users.find_one_and_update({"username": username}, {"$inc": {"views": 1}})
     if not user:
         raise HTTPException(404, "No such page")
     p = dict(user["profile"])
@@ -337,7 +343,7 @@ async def delete_business(slug: str, user=Depends(current_user)):
 
 @app.get("/b/{slug}")
 async def get_business(slug: str):
-    doc = await db.businesses.find_one({"slug": slug})
+    doc = await db.businesses.find_one_and_update({"slug": slug}, {"$inc": {"views": 1}})
     if not doc:
         raise HTTPException(404, "No such page")
     return public_biz(doc)
@@ -769,7 +775,7 @@ async def search_jobs(q: str = Query("", max_length=60), city: str = Query("", m
 
 @app.get("/jobs/{jid}")
 async def get_job(jid: str):
-    job = await db.jobs.find_one({"_id": oid(jid)})
+    job = await db.jobs.find_one_and_update({"_id": oid(jid)}, {"$inc": {"views": 1}})
     if not job:
         raise HTTPException(404, "Job not found")
     return job_out(job)
@@ -1132,3 +1138,197 @@ async def register_device(data: Device, user=Depends(current_user)):
 async def remove_device(data: DeviceRemove, user=Depends(current_user)):
     await db.devices.delete_one({"token": data.token, "user": user["_id"]})
     return {"ok": True}
+
+
+# ---------- Public feed (home page) ----------
+import hashlib
+
+from fastapi import Response
+from fastapi.security import HTTPBearer as _OptionalBearer
+
+_optional_bearer = _OptionalBearer(auto_error=False)
+
+
+async def optional_user(cred=Depends(_optional_bearer)):
+    """The feed is public. If a valid token is sent we also report what the person liked."""
+    if not cred:
+        return None
+    try:
+        uid = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])["sub"]
+        return await db.users.find_one({"_id": ObjectId(uid)}, {"_id": 1})
+    except Exception:
+        return None
+
+
+def aware(dt):
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def feed_score(created, views, likes, seed, ref, matched_words, distance, radius):
+    """Same idea as a social feed: brand-new posts jump to the top for 2 hours, then fade.
+    Likes and views add to the score. A random nudge, fixed per visit by `seed`, keeps the
+    order stable while scrolling but different every time the app is opened."""
+    age_h = max(0.0, (datetime.now(timezone.utc) - aware(created)).total_seconds() / 3600)
+    recency = 10000.0 if age_h <= 2 else 100.0 * math.exp(-0.008 * age_h)
+    engagement = (views or 0) * 0.3 + (likes or 0) * 2.0
+    h = hashlib.md5(f"{seed or 'default'}:{ref}".encode()).hexdigest()
+    jitter = int(h[:8], 16) / 0xFFFFFFFF * 300
+    bonus = 200.0 * matched_words
+    near = 400.0 * (1 - distance / radius) if distance is not None and distance <= radius else 0.0
+    return recency + engagement + jitter + bonus + near
+
+
+def feed_item(kind, ref, owner, title, subtitle, text, place, image, created, views, likes, score,
+              distance=None):
+    return {"kind": kind, "id": ref, "title": title, "subtitle": subtitle, "text": text[:160],
+            "place": place, "image": image, "likes": likes or 0, "views": views or 0,
+            "liked": False, "distance_km": distance, "posted": aware(created).isoformat(),
+            "_owner": owner, "_score": score}
+
+
+def words_in(haystack, words):
+    h = haystack.lower()
+    return sum(1 for w in words if w in h)
+
+
+@app.get("/feed")
+async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
+               q: str = Query("", max_length=60), seed: str = Query("", max_length=40),
+               skip: int = Query(0, ge=0, le=600), limit: int = Query(12, ge=1, le=30),
+               lat: float | None = Query(None, ge=-90, le=90),
+               lng: float | None = Query(None, ge=-180, le=180),
+               radius_km: float = Query(50, gt=0, le=500),
+               user=Depends(optional_user)):
+    words = [w for w in re.split(r"\s+", q.strip().lower()) if w][:6]
+
+    def any_word(fields):
+        return {"$or": [{f: {"$regex": re.escape(w), "$options": "i"}} for w in words for f in fields]}
+
+    items = []
+    if kind in ("all", "business"):
+        flt = any_word(["name", "category", "description", "city", "state", "items.title"]) if words else {}
+        async for d in db.businesses.find(flt).sort("_id", -1).limit(300):
+            place = ", ".join(x for x in (d.get("city"), d.get("state")) if x)
+            hay = " ".join([d.get("name", ""), d.get("category", ""), d.get("description", ""), place,
+                            " ".join(i.get("title", "") for i in d.get("items", []))])
+            dist = None
+            if lat is not None and lng is not None and d.get("location"):
+                dlng, dlat = d["location"]["coordinates"]
+                dist = round(km_between(lat, lng, dlat, dlng), 1)
+            sc = feed_score(d["_id"].generation_time, d.get("views"), d.get("likes"), seed, d["slug"],
+                            words_in(hay, words), dist, radius_km)
+            items.append(feed_item("business", d["slug"], f"b:{d['owner']}", d["name"], d.get("category", ""),
+                                   d.get("description", ""), place,
+                                   f"/img/b/{d['slug']}" if d.get("logo") else None,
+                                   d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
+    if kind in ("all", "person"):
+        flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}}
+        if words:
+            flt = {"$and": [flt, any_word(["profile.full_name", "profile.headline", "profile.bio",
+                                           "profile.skills", "username"])]}
+        async for u in db.users.find(flt).sort("_id", -1).limit(300):
+            p = u.get("profile", {})
+            hay = " ".join([p.get("full_name", ""), p.get("headline", ""), p.get("bio", ""),
+                            p.get("skills", ""), u["username"]])
+            place = p.get("location", "") if p.get("show_location") else ""
+            sc = feed_score(u["_id"].generation_time, u.get("views"), u.get("likes"), seed, u["username"],
+                            words_in(hay, words), None, radius_km)
+            items.append(feed_item("person", u["username"], f"u:{u['_id']}",
+                                   p.get("full_name") or u["username"], p.get("headline", ""),
+                                   p.get("bio", ""), place,
+                                   f"/img/u/{u['username']}" if u.get("photo") else None,
+                                   u["_id"].generation_time, u.get("views"), u.get("likes"), sc))
+    if kind in ("all", "job"):
+        flt = {"status": "open"}
+        if words:
+            flt = {"$and": [flt, any_word(["title", "description", "company_name", "city", "state"])]}
+        async for j in db.jobs.find(flt).sort("_id", -1).limit(300):
+            place = ", ".join(x for x in (j.get("city"), j.get("state")) if x)
+            hay = " ".join([j["title"], j["description"], j["company_name"], place])
+            sub = " · ".join(x for x in (j["company_name"], j.get("type"), j.get("pay")) if x)
+            sc = feed_score(j["created"], j.get("views"), j.get("likes"), seed, str(j["_id"]),
+                            words_in(hay, words), None, radius_km)
+            items.append(feed_item("job", str(j["_id"]), f"c:{j['company']}", j["title"], sub,
+                                   j["description"], place, None, j["created"], j.get("views"),
+                                   j.get("likes"), sc))
+
+    items.sort(key=lambda i: i["_score"], reverse=True)
+    # Take turns between owners so one busy account cannot fill the whole screen.
+    by_owner, order = {}, []
+    for it in items:
+        if it["_owner"] not in by_owner:
+            by_owner[it["_owner"]] = []
+            order.append(it["_owner"])
+        by_owner[it["_owner"]].append(it)
+    mixed = []
+    while any(by_owner[o] for o in order):
+        for o in order:
+            if by_owner[o]:
+                mixed.append(by_owner[o].pop(0))
+    page = mixed[skip:skip + limit]
+
+    if user and page:
+        liked = {(l["kind"], l["ref"]) async for l in db.likes.find(
+            {"user": user["_id"], "$or": [{"kind": i["kind"], "ref": i["id"]} for i in page]})}
+        for it in page:
+            it["liked"] = (it["kind"], it["id"]) in liked
+    for it in page:
+        it.pop("_owner"), it.pop("_score")
+    return {"items": page, "total": len(mixed), "next": skip + limit if skip + limit < len(mixed) else None}
+
+
+class LikeIn(BaseModel):
+    kind: str = Field(pattern="^(business|person|job)$")
+    id: str = Field(min_length=1, max_length=60)
+
+
+def like_target(kind, ref):
+    if kind == "business":
+        return db.businesses, {"slug": ref}
+    if kind == "person":
+        return db.users, {"username": ref, "profile.listed": True}
+    return db.jobs, {"_id": oid(ref), "status": "open"}
+
+
+@app.post("/feed/like")
+async def feed_like(data: LikeIn, user=Depends(current_user)):
+    coll, flt = like_target(data.kind, data.id)
+    target = await coll.find_one(flt, {"likes": 1})
+    if not target:
+        raise HTTPException(404, "Not found")
+    key = {"user": user["_id"], "kind": data.kind, "ref": data.id}
+    if (await db.likes.delete_one(key)).deleted_count:
+        liked, step = False, -1
+    else:
+        try:
+            await db.likes.insert_one({**key, "at": datetime.now(timezone.utc)})
+            liked, step = True, 1
+        except DuplicateKeyError:
+            liked, step = True, 0
+    count = max(0, (target.get("likes") or 0) + step)
+    await coll.update_one({"_id": target["_id"]}, {"$set": {"likes": count}})
+    return {"liked": liked, "likes": count}
+
+
+def image_response(data_url):
+    if not data_url or "," not in data_url:
+        raise HTTPException(404, "No image")
+    import base64
+    head, body = data_url.split(",", 1)
+    mime = head[5:].split(";")[0]
+    if mime not in ("image/jpeg", "image/png"):
+        raise HTTPException(404, "No image")
+    return Response(base64.b64decode(body), media_type=mime,
+                    headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/img/b/{slug}")
+async def business_image(slug: str):
+    d = await db.businesses.find_one({"slug": slug}, {"logo": 1})
+    return image_response(d and d.get("logo"))
+
+
+@app.get("/img/u/{username}")
+async def user_image(username: str):
+    d = await db.users.find_one({"username": username}, {"photo": 1})
+    return image_response(d and d.get("photo"))
