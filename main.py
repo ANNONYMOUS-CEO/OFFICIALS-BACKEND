@@ -58,6 +58,8 @@ async def indexes():
     await db.trust_requests.create_index([("kind", 1), ("ref", 1)])
     await db.requests.create_index([("slug", 1), ("status", 1)])
     await db.requests.create_index([("customer", 1), ("at", -1)])
+    await db.designs.create_index([("space", 1), ("updated", -1)])
+    await db.brands.create_index("space")
 
 
 class Register(BaseModel):
@@ -552,6 +554,8 @@ async def delete_business(slug: str, user=Depends(current_user)):
     await db.reviews.delete_many({"slug": slug})
     await db.requests.delete_many({"slug": slug})
     await db.trust_requests.delete_many({"kind": "b", "ref": slug})
+    await db.designs.delete_many({"space": f"business:{slug}"})
+    await db.brands.delete_many({"space": f"business:{slug}"})
     await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
 
@@ -1725,6 +1729,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.reviews.delete_many({"slug": {"$in": slugs}})
         await db.saves.delete_many({"kind": "business", "ref": {"$in": slugs}})
         await db.reports.delete_many({"kind": "b", "ref": {"$in": slugs}})
+        await db.designs.delete_many({"space": {"$in": [f"business:{x}" for x in slugs]}})
+        await db.brands.delete_many({"space": {"$in": [f"business:{x}" for x in slugs]}})
         await db.requests.delete_many({"slug": {"$in": slugs}})
         await db.trust_requests.delete_many({"kind": "b", "ref": {"$in": slugs}})
         await db.businesses.delete_many({"owner": uid})
@@ -1737,6 +1743,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
             await db.jobs.delete_many({"_id": {"$in": job_ids}})
         await db.company_letters.delete_many({"company": c["_id"]})
         await db.trust_requests.delete_many({"kind": "c", "ref": str(c["_id"])})
+        await db.designs.delete_many({"space": f"company:{c['_id']}"})
+        await db.brands.delete_many({"space": f"company:{c['_id']}"})
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
     # reviews they wrote (and the averages they were part of)
@@ -1753,6 +1761,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications", "audit", "trust_requests"):
         await db[coll].delete_many({"user": uid})
     await db.requests.delete_many({"customer": uid})
+    await db.designs.delete_many({"space": f"personal:{uid}"})
+    await db.brands.delete_many({"space": f"personal:{uid}"})
     await db.reports.delete_many({"by": uid})
     await db.letters.delete_many({"owner": uid})
     await db.users.delete_one({"_id": uid})
@@ -2086,3 +2096,8 @@ app.include_router(spaces_router)
 # ---------- Trust: verified badges and work requests (code in trust.py) ----------
 from trust import router as trust_router  # noqa: E402
 app.include_router(trust_router)
+
+
+# ---------- Studio: brand kit and saved designs (code in studio.py) ----------
+from studio import router as studio_router  # noqa: E402
+app.include_router(studio_router)
