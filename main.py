@@ -40,6 +40,7 @@ async def indexes():
     await db.devices.create_index("token", unique=True)
     await db.devices.create_index("user")
     await db.likes.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
+    await db.saves.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
     await db.users.create_index([("profile.listed", 1)])
     await db.resets.create_index("expires", expireAfterSeconds=0)
     await db.resets.create_index("hash", unique=True)
@@ -1504,7 +1505,7 @@ def feed_item(kind, ref, owner, title, subtitle, text, place, image, created, vi
               distance=None):
     return {"kind": kind, "id": ref, "title": title, "subtitle": subtitle, "text": text[:160],
             "place": place, "image": image, "likes": likes or 0, "views": views or 0,
-            "liked": False, "distance_km": distance, "posted": aware(created).isoformat(),
+            "liked": False, "saved": False, "distance_km": distance, "posted": aware(created).isoformat(),
             "_owner": owner, "_score": score}
 
 
@@ -1597,6 +1598,10 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
             {"user": user["_id"], "$or": [{"kind": i["kind"], "ref": i["id"]} for i in page]})}
         for it in page:
             it["liked"] = (it["kind"], it["id"]) in liked
+        saved = {(l["kind"], l["ref"]) async for l in db.saves.find(
+            {"user": user["_id"], "$or": [{"kind": i["kind"], "ref": i["id"]} for i in page]})}
+        for it in page:
+            it["saved"] = (it["kind"], it["id"]) in saved
     for it in page:
         it.pop("_owner"), it.pop("_score")
     return {"items": page, "total": len(mixed), "next": skip + limit if skip + limit < len(mixed) else None}
@@ -1633,6 +1638,54 @@ async def feed_like(data: LikeIn, user=Depends(current_user)):
     count = max(0, (target.get("likes") or 0) + step)
     await coll.update_one({"_id": target["_id"]}, {"$set": {"likes": count}})
     return {"liked": liked, "likes": count}
+
+
+# ---------- Saved (bookmarks) ----------
+async def saved_target(kind, ref):
+    ok = {"hidden": {"$ne": True}}
+    if kind == "business":
+        return await db.businesses.find_one({"slug": ref, **ok})
+    if kind == "person":
+        return await db.users.find_one({"username": ref, **ok})
+    return await db.jobs.find_one({"_id": oid(ref), "status": "open", **ok})
+
+
+@app.post("/saves", dependencies=[limit("saves", 120, 3600)])
+async def toggle_save(data: LikeIn, user=Depends(current_user)):
+    if not await saved_target(data.kind, data.id):
+        raise HTTPException(404, "Not found")
+    key = {"user": user["_id"], "kind": data.kind, "ref": data.id}
+    if (await db.saves.delete_one(key)).deleted_count:
+        return {"saved": False}
+    if await db.saves.count_documents({"user": user["_id"]}) >= 300:
+        raise HTTPException(409, "Your saved list is full. Remove some first.")
+    try:
+        await db.saves.insert_one({**key, "at": datetime.now(timezone.utc)})
+    except DuplicateKeyError:
+        pass
+    return {"saved": True}
+
+
+@app.get("/saves")
+async def my_saves(user=Depends(current_user)):
+    out = []
+    async for sv in db.saves.find({"user": user["_id"]}).sort("_id", -1).limit(300):
+        t = await saved_target(sv["kind"], sv["ref"])
+        if not t:
+            continue  # removed, hidden or closed since it was saved
+        if sv["kind"] == "business":
+            row = {"title": t["name"], "subtitle": t.get("category", ""), "place": ", ".join(x for x in (t.get("city"), t.get("state")) if x),
+                   "image": feed_image(t.get("logo"), f"/img/b/{t['slug']}")}
+        elif sv["kind"] == "person":
+            p = t.get("profile", {})
+            row = {"title": p.get("full_name") or t["username"], "subtitle": p.get("headline", ""),
+                   "place": p.get("location", "") if p.get("show_location") else "",
+                   "image": feed_image(t.get("photo"), f"/img/u/{t['username']}")}
+        else:
+            row = {"title": t["title"], "subtitle": " · ".join(x for x in (t["company_name"], t.get("pay")) if x),
+                   "place": ", ".join(x for x in (t.get("city"), t.get("state")) if x), "image": None}
+        out.append({"kind": sv["kind"], "id": sv["ref"], **row, "saved": True})
+    return out
 
 
 def feed_image(stored, path):
