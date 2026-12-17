@@ -41,6 +41,8 @@ async def indexes():
     await db.devices.create_index("user")
     await db.likes.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
     await db.saves.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
+    await db.reviews.create_index([("slug", 1), ("user", 1)], unique=True)
+    await db.reviews.create_index([("slug", 1), ("at", -1)])
     await db.users.create_index([("profile.listed", 1)])
     await db.resets.create_index("expires", expireAfterSeconds=0)
     await db.limits.create_index("expires", expireAfterSeconds=0)
@@ -530,6 +532,7 @@ async def delete_business(slug: str, user=Depends(current_user)):
     result = await db.businesses.delete_one({"slug": slug, "owner": user["_id"]})
     if not result.deleted_count:
         raise HTTPException(404, "Page not found")
+    await db.reviews.delete_many({"slug": slug})
     await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
 
@@ -552,7 +555,7 @@ async def report_business(slug: str, data: Report):
 
 
 # ---------- Reports and moderation ----------
-TARGETS = {"b": ("businesses", "slug"), "u": ("users", "username"), "jobs": ("jobs", "_id")}
+TARGETS = {"b": ("businesses", "slug"), "u": ("users", "username"), "jobs": ("jobs", "_id"), "r": ("reviews", "_id")}
 
 
 def is_admin(user) -> bool:
@@ -574,7 +577,7 @@ def target_filter(kind: str, ref: str):
 
 
 class ReportIn(BaseModel):
-    kind: str = Field(pattern="^(b|u|jobs)$")
+    kind: str = Field(pattern="^(b|u|jobs|r)$")
     ref: str = Field(min_length=1, max_length=60)
     reason: str = Field(min_length=3, max_length=500)
 
@@ -589,6 +592,8 @@ async def create_report(data: ReportIn, user=Depends(current_user)):
         raise HTTPException(422, "You cannot report yourself")
     if data.kind == "b" and target.get("owner") == user["_id"]:
         raise HTTPException(422, "You cannot report your own page")
+    if data.kind == "r" and target["user"] == user["_id"]:
+        raise HTTPException(422, "You cannot report your own review")
     await db.reports.update_one(
         {"kind": data.kind, "ref": data.ref, "by": user["_id"], "status": "open"},
         {"$setOnInsert": {"reason": data.reason, "at": datetime.now(timezone.utc)}}, upsert=True)
@@ -600,6 +605,8 @@ async def target_title(kind, doc):
         return doc["name"]
     if kind == "u":
         return (doc.get("profile") or {}).get("full_name") or doc["username"]
+    if kind == "r":
+        return f"{doc['rating']}★ review of {doc['slug']}: {doc['text'][:80]}"
     return f"{doc['title']} ({doc.get('company_name', '')})"
 
 
@@ -626,7 +633,7 @@ async def admin_reports(admin=Depends(admin_user)):
 
 
 class Decision(BaseModel):
-    kind: str = Field(pattern="^(b|u|jobs)$")
+    kind: str = Field(pattern="^(b|u|jobs|r)$")
     ref: str = Field(min_length=1, max_length=60)
     action: str = Field(pattern="^(dismiss|hide|restore)$")
 
@@ -641,6 +648,8 @@ async def admin_decide(data: Decision, admin=Depends(admin_user)):
         await coll.update_one({"_id": target["_id"]}, {"$set": {"hidden": True}})
     elif data.action == "restore":
         await coll.update_one({"_id": target["_id"]}, {"$unset": {"hidden": ""}})
+    if data.kind == "r":
+        await refresh_rating(target["slug"])
     await db.reports.update_many(
         {"kind": data.kind, "$or": [{"ref": data.ref}, {"slug": data.ref}], "status": "open"},
         {"$set": {"status": "closed", "decision": data.action, "decided_by": admin["_id"]}})
@@ -672,14 +681,16 @@ async def search(q: str = Query("", max_length=60), city: str = Query("", max_le
             "$geometry": {"type": "Point", "coordinates": [lng, lat]},
             "$maxDistance": radius_km * 1000}}
     cursor = db.businesses.find(flt, {"slug": 1, "name": 1, "category": 1, "city": 1,
-                                      "state": 1, "logo": 1, "description": 1, "location": 1})
+                                      "state": 1, "logo": 1, "description": 1, "location": 1,
+                                      "rating_avg": 1, "rating_count": 1})
     if not near:
         cursor = cursor.sort("_id", -1)
     results = []
     async for d in cursor.limit(30):
         row = {"slug": d["slug"], "name": d["name"], "category": d.get("category", ""),
                "city": d.get("city", ""), "state": d.get("state", ""), "logo": d.get("logo"),
-               "description": d.get("description", "")[:140], "distance_km": None}
+               "description": d.get("description", "")[:140], "distance_km": None,
+               "rating": d.get("rating_avg"), "rating_count": d.get("rating_count", 0)}
         if near and d.get("location"):
             dlng, dlat = d["location"]["coordinates"]
             row["distance_km"] = round(km_between(lat, lng, dlat, dlng), 1)
@@ -1572,6 +1583,8 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    d.get("description", ""), place,
                                    feed_image(d.get("logo"), f"/img/b/{d['slug']}"),
                                    d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
+            items[-1]["rating"] = d.get("rating_avg")
+            items[-1]["rating_count"] = d.get("rating_count", 0)
     if kind in ("all", "person"):
         flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}, "hidden": {"$ne": True}}
         if mail_enabled():
@@ -1665,6 +1678,78 @@ async def feed_like(data: LikeIn, user=Depends(current_user)):
     count = max(0, (target.get("likes") or 0) + step)
     await coll.update_one({"_id": target["_id"]}, {"$set": {"likes": count}})
     return {"liked": liked, "likes": count}
+
+
+# ---------- Reviews and ratings ----------
+class ReviewIn(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    text: str = Field("", max_length=500)
+
+
+async def refresh_rating(slug: str):
+    total = count = 0
+    async for r in db.reviews.find({"slug": slug, "hidden": {"$ne": True}}, {"rating": 1}):
+        total += r["rating"]
+        count += 1
+    ops = {"$set": {"rating_avg": round(total / count, 1), "rating_count": count}} if count \
+        else {"$unset": {"rating_avg": "", "rating_count": ""}}
+    await db.businesses.update_one({"slug": slug}, ops)
+
+
+async def visible_business(slug: str):
+    biz = await db.businesses.find_one({"slug": slug, "hidden": {"$ne": True}}, {"owner": 1})
+    if not biz:
+        raise HTTPException(404, "No such page")
+    return biz
+
+
+@app.get("/b/{slug}/reviews")
+async def list_reviews(slug: str, skip: int = Query(0, ge=0, le=5000), user=Depends(optional_user)):
+    biz = await db.businesses.find_one({"slug": slug, "hidden": {"$ne": True}}, {"rating_avg": 1, "rating_count": 1})
+    if not biz:
+        raise HTTPException(404, "No such page")
+    rows = [r async for r in db.reviews.find({"slug": slug, "hidden": {"$ne": True}}).sort("at", -1).skip(skip).limit(20)]
+    names = {u["_id"]: u async for u in db.users.find({"_id": {"$in": [r["user"] for r in rows]}}, {"username": 1, "profile.full_name": 1})}
+    items = [{"id": str(r["_id"]), "rating": r["rating"], "text": r["text"], "at": r["at"].isoformat(),
+              "edited": bool(r.get("edited")), "name": display_name(names[r["user"]]) if r["user"] in names else "Former user",
+              "mine": bool(user and r["user"] == user["_id"])} for r in rows]
+    mine = None
+    if user:
+        m = await db.reviews.find_one({"slug": slug, "user": user["_id"]})
+        if m:
+            mine = {"id": str(m["_id"]), "rating": m["rating"], "text": m["text"], "hidden": bool(m.get("hidden"))}
+    return {"average": biz.get("rating_avg"), "count": biz.get("rating_count", 0), "items": items, "mine": mine,
+            "next": skip + 20 if len(rows) == 20 else None}
+
+
+@app.put("/b/{slug}/reviews", dependencies=[limit("reviews", 20, 3600)])
+async def save_review(slug: str, data: ReviewIn, user=Depends(current_user)):
+    require_verified(user)
+    biz = await visible_business(slug)
+    if biz["owner"] == user["_id"]:
+        raise HTTPException(422, "You cannot review your own page")
+    now = datetime.now(timezone.utc)
+    existing = await db.reviews.find_one({"slug": slug, "user": user["_id"]})
+    if existing and existing.get("hidden"):
+        raise HTTPException(403, "Your review was removed by a moderator")
+    text = data.text.strip()
+    if existing:
+        await db.reviews.update_one({"_id": existing["_id"]}, {"$set": {"rating": data.rating, "text": text, "edited": True, "edited_at": now}})
+    else:
+        await db.reviews.insert_one({"slug": slug, "user": user["_id"], "rating": data.rating, "text": text, "at": now})
+    await refresh_rating(slug)
+    if not existing:
+        await notify(biz["owner"], f"New {data.rating}★ review on your page", f"/b/{slug}")
+    return {"ok": True}
+
+
+@app.delete("/b/{slug}/reviews")
+async def delete_review(slug: str, user=Depends(current_user)):
+    res = await db.reviews.delete_one({"slug": slug, "user": user["_id"], "hidden": {"$ne": True}})
+    if not res.deleted_count:
+        raise HTTPException(404, "You have no review here")
+    await refresh_rating(slug)
+    return {"ok": True}
 
 
 # ---------- Saved (bookmarks) ----------
