@@ -41,6 +41,8 @@ async def indexes():
     await db.devices.create_index("user")
     await db.likes.create_index([("user", 1), ("kind", 1), ("ref", 1)], unique=True)
     await db.users.create_index([("profile.listed", 1)])
+    await db.resets.create_index("expires", expireAfterSeconds=0)
+    await db.resets.create_index("hash", unique=True)
 
 
 class Register(BaseModel):
@@ -96,14 +98,18 @@ def limit(name: str, count: int, seconds: int):
 
 
 def token(user_id) -> dict:
-    exp = datetime.now(timezone.utc) + timedelta(days=1)
-    return {"token": jwt.encode({"sub": str(user_id), "exp": exp}, SECRET, "HS256")}
+    now = datetime.now(timezone.utc)
+    claims = {"sub": str(user_id), "iat": int(now.timestamp()), "exp": now + timedelta(days=1)}
+    return {"token": jwt.encode(claims, SECRET, "HS256")}
 
 
 async def current_user(cred=Depends(HTTPBearer())):
     try:
-        uid = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])["sub"]
-        user = await db.users.find_one({"_id": ObjectId(uid)})
+        claims = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])
+        user = await db.users.find_one({"_id": ObjectId(claims["sub"])})
+        # Signing in again is required after the password changed.
+        if user and claims.get("iat", 0) < user.get("pw_changed", 0):
+            user = None
     except Exception:
         user = None
     if not user:
@@ -1417,3 +1423,79 @@ async def business_image(slug: str):
 async def user_image(username: str):
     d = await db.users.find_one({"username": username}, {"photo": 1})
     return image_response(d and d.get("photo"))
+
+
+# ---------- Password reset and change ----------
+class Forgot(BaseModel):
+    email: EmailStr
+
+
+class ResetIn(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+    password: str = Field(min_length=8, max_length=72)
+
+
+class ChangePassword(BaseModel):
+    current: str = Field(max_length=72)
+    password: str = Field(min_length=8, max_length=72)
+
+
+def hash_reset_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+async def send_email(to: str, subject: str, text: str):
+    """Sends through Resend's web API (Render's free plan blocks normal email ports).
+    If it is not set up, or fails, we only log. The person is never told whether an account exists."""
+    key, sender = os.getenv("RESEND_API_KEY"), os.getenv("MAIL_FROM")
+    if not key or not sender:
+        logging.getLogger("officials").warning("Email is not set up (RESEND_API_KEY / MAIL_FROM); not sending.")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post("https://api.resend.com/emails",
+                                  headers={"Authorization": f"Bearer {key}"},
+                                  json={"from": sender, "to": [to], "subject": subject, "text": text})
+        if r.status_code >= 300:
+            logging.getLogger("officials").warning("Email provider refused the message: %s", r.status_code)
+    except Exception:
+        logging.getLogger("officials").warning("Email could not be sent", exc_info=True)
+
+
+@app.post("/password/forgot", dependencies=[limit("forgot", 5, 3600)])
+async def forgot_password(data: Forgot):
+    user = await db.users.find_one({"email": data.email.lower()}, {"username": 1, "email": 1})
+    if user:
+        raw = secrets.token_urlsafe(32)
+        await db.resets.delete_many({"user": user["_id"]})
+        await db.resets.insert_one({"user": user["_id"], "hash": hash_reset_token(raw),
+                                    "expires": datetime.now(timezone.utc) + timedelta(hours=1)})
+        link = f"{os.environ['FRONTEND_URL'].rstrip('/')}/reset?token={raw}"
+        await send_email(
+            user["email"], "Reset your Officials password",
+            f"Hello {user['username']},\n\nSomeone asked to reset the password for your Officials account. "
+            f"Open this link within 1 hour to choose a new password:\n\n{link}\n\n"
+            "If this was not you, ignore this email. Your password stays the same.\n\nOfficials")
+    return {"ok": True}  # same answer whether or not the email has an account
+
+
+@app.post("/password/reset", dependencies=[limit("reset", 10, 3600)])
+async def reset_password(data: ResetIn):
+    row = await db.resets.find_one_and_delete({"hash": hash_reset_token(data.token)})
+    if not row or aware(row["expires"]) < datetime.now(timezone.utc):
+        raise HTTPException(400, "This link has expired or was already used. Ask for a new one.")
+    hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
+    await db.users.update_one({"_id": row["user"]},
+                              {"$set": {"password": hashed, "pw_changed": int(datetime.now(timezone.utc).timestamp())}})
+    await db.resets.delete_many({"user": row["user"]})
+    return {"ok": True}
+
+
+@app.put("/me/password", dependencies=[limit("chpw", 10, 3600)])
+async def change_password(data: ChangePassword, user=Depends(current_user)):
+    if not bcrypt.checkpw(data.current.encode()[:72], user["password"]):
+        raise HTTPException(403, "Your current password is wrong")
+    hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
+    now = int(datetime.now(timezone.utc).timestamp())
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"password": hashed, "pw_changed": now}})
+    return token(user["_id"])  # other devices must sign in again; this one keeps going
