@@ -62,6 +62,11 @@ async def indexes():
     await db.company_docs.create_index([("company", 1), ("created", -1)])
     await db.company_staff.create_index([("company", 1), ("user", 1)])
     await db.follows.create_index([("slug", 1), ("user", 1)])
+    await db.company_posts.create_index([("company", 1), ("created", -1)])
+    await db.post_reads.create_index([("post", 1), ("user", 1)])
+    await db.company_channels.create_index([("company", 1), ("created", 1)])
+    await db.channel_msgs.create_index([("channel", 1), ("at", -1)])
+    await db.meetings.create_index([("company", 1), ("start", -1)])
     await db.announcements.create_index([("slug", 1), ("at", -1)])
     await db.biz_docs.create_index([("slug", 1), ("created", -1)])
     await db.biz_docs.create_index("request")
@@ -1761,6 +1766,10 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.company_docs.delete_many({"company": c["_id"]})
         await db.company_staff.delete_many({"company": c["_id"]})
         await db.id_cards.delete_many({"company": c["_id"]})
+        pids = [p["_id"] async for p in db.company_posts.find({"company": c["_id"]}, {"_id": 1})]
+        await db.post_reads.delete_many({"post": {"$in": pids}})
+        for coll in ("company_posts", "company_channels", "channel_msgs", "meetings"):
+            await db[coll].delete_many({"company": c["_id"]})
         await db.brands.delete_many({"space": f"company:{c['_id']}"})
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
@@ -2133,3 +2142,7 @@ app.include_router(staff_router)
 # ---------- Followers, announcements, quotes and invoices (code in bizplus.py) ----------
 from bizplus import router as bizplus_router  # noqa: E402
 app.include_router(bizplus_router)
+
+# ---------- Company announcements, channels and meetings (code in comms.py) ----------
+from comms import router as comms_router  # noqa: E402
+app.include_router(comms_router)
