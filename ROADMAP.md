@@ -15,7 +15,7 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 | 0 | Phases 1-10, feed, roles, password reset, email verification, Cloudinary, link previews, reports, saved, hardening, reviews, legal pages, delete account | Done and pushed |
 | 1 | Safety net: tests in the repo, health route, pinned versions, CI | Done. Backend split into modules is done for new code only (see "Code layout") |
 | 2 | Spaces: switcher, per-space details, per-space PIN, company PIN rule, activity log | Done |
-| 3 | Trust layer: verification levels, job record tied to reviews, verified badge | To do |
+| 3 | Trust layer: admin-reviewed verified badge (person, business, company with CAC number and certificate photo), work requests, reviews marked "verified job", jobs-done count | Done. Phone verification is not included because it needs an SMS provider |
 | 4 | Studio editor E1-E2: drag-and-drop editor, data fields, brand kit, templates, multi-page PDF | To do |
 | 5 | Company profile (Nigerian style) and document vault with expiry reminders | To do |
 | 6 | Staff: permissions, directory, org chart, ID cards with QR verify and revoke, bulk cards | To do |

@@ -54,6 +54,10 @@ async def indexes():
     await db.limits.create_index("expires", expireAfterSeconds=0)
     await db.resets.create_index("hash", unique=True)
     await db.audit.create_index([("user", 1), ("at", -1)])
+    await db.trust_requests.create_index([("status", 1), ("at", 1)])
+    await db.trust_requests.create_index([("kind", 1), ("ref", 1)])
+    await db.requests.create_index([("slug", 1), ("status", 1)])
+    await db.requests.create_index([("customer", 1), ("at", -1)])
 
 
 class Register(BaseModel):
@@ -207,7 +211,8 @@ async def login(data: Login):
 async def me(user=Depends(current_user)):
     return {"username": user["username"], "profile": user["profile"], "is_admin": is_admin(user),
             "photo": user.get("photo"), "account_type": user.get("account_type", "individual"),
-            "email_verified": bool(user.get("email_verified")), "verification_required": mail_enabled()}
+            "email_verified": bool(user.get("email_verified")), "verification_required": mail_enabled(),
+            "verified": bool(user.get("verified"))}
 
 
 @app.put("/me")
@@ -226,7 +231,7 @@ async def public(username: str):
     for field in ("phone", "location"):
         if not p.pop(f"show_{field}", False):
             p.pop(field, None)
-    return {"username": username, "profile": p, "photo": user.get("photo")}
+    return {"username": username, "profile": p, "photo": user.get("photo"), "verified": bool(user.get("verified"))}
 
 
 # ---------- CV and letters ----------
@@ -513,8 +518,8 @@ async def create_business(data: NewBusiness, user=Depends(current_user)):
 
 @app.get("/businesses/mine")
 async def my_businesses(user=Depends(current_user)):
-    docs = db.businesses.find({"owner": user["_id"]}, {"slug": 1, "name": 1}).limit(10)
-    return [{"slug": d["slug"], "name": d["name"]} async for d in docs]
+    docs = db.businesses.find({"owner": user["_id"]}, {"slug": 1, "name": 1, "verified": 1}).limit(10)
+    return [{"slug": d["slug"], "name": d["name"], "verified": bool(d.get("verified"))} async for d in docs]
 
 
 @app.put("/businesses/{slug}")
@@ -545,6 +550,8 @@ async def delete_business(slug: str, user=Depends(current_user)):
     if not result.deleted_count:
         raise HTTPException(404, "Page not found")
     await db.reviews.delete_many({"slug": slug})
+    await db.requests.delete_many({"slug": slug})
+    await db.trust_requests.delete_many({"kind": "b", "ref": slug})
     await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
 
@@ -694,7 +701,7 @@ async def search(q: str = Query("", max_length=60), city: str = Query("", max_le
             "$maxDistance": radius_km * 1000}}
     cursor = db.businesses.find(flt, {"slug": 1, "name": 1, "category": 1, "city": 1,
                                       "state": 1, "logo": 1, "description": 1, "location": 1,
-                                      "rating_avg": 1, "rating_count": 1})
+                                      "rating_avg": 1, "rating_count": 1, "verified": 1, "jobs_done": 1})
     if not near:
         cursor = cursor.sort("_id", -1)
     results = []
@@ -702,7 +709,8 @@ async def search(q: str = Query("", max_length=60), city: str = Query("", max_le
         row = {"slug": d["slug"], "name": d["name"], "category": d.get("category", ""),
                "city": d.get("city", ""), "state": d.get("state", ""), "logo": d.get("logo"),
                "description": d.get("description", "")[:140], "distance_km": None,
-               "rating": d.get("rating_avg"), "rating_count": d.get("rating_count", 0)}
+               "rating": d.get("rating_avg"), "rating_count": d.get("rating_count", 0),
+               "verified": bool(d.get("verified")), "jobs_done": d.get("jobs_done", 0)}
         if near and d.get("location"):
             dlng, dlat = d["location"]["coordinates"]
             row["distance_km"] = round(km_between(lat, lng, dlat, dlng), 1)
@@ -843,7 +851,7 @@ async def get_company(cid: str, user=Depends(current_user)):
                 "status": m["status"], "owner": m["user"] == c["owner"],
                 "role": "admin" if m["user"] == c["owner"] else m.get("role", "member")}
                for m in c["members"] if my_role in ("admin", "hr") or m["status"] == "active"]
-    return {"id": cid, "name": c["name"], "stamp": c.get("stamp"), "is_admin": admin,
+    return {"id": cid, "name": c["name"], "stamp": c.get("stamp"), "is_admin": admin, "verified": bool(c.get("verified")),
             "my_role": my_role, "can_hire": my_role in ("admin", "hr"),
             "can_stamp": may_stamp(c, user) and bool(c.get("stamp")), "members": members}
 
@@ -1075,7 +1083,7 @@ def job_out(j):
     return {"id": str(j["_id"]), "title": j["title"], "description": j["description"],
             "city": j["city"], "state": j["state"], "type": j["type"], "pay": j["pay"],
             "status": j["status"], "company_name": j["company_name"],
-            "created": j["created"].isoformat()}
+            "created": j["created"].isoformat(), "company_verified": bool(j.get("company_verified"))}
 
 
 async def admin_job(jid: str, user):
@@ -1101,7 +1109,7 @@ async def post_job(cid: str, data: JobIn, user=Depends(current_user)):
     if await db.jobs.count_documents({"company": c["_id"], "status": "open"}) >= 20:
         raise HTTPException(409, "You can have up to 20 open jobs. Close one first.")
     result = await db.jobs.insert_one({
-        **data.model_dump(), "company": c["_id"], "company_name": c["name"],
+        **data.model_dump(), "company": c["_id"], "company_name": c["name"], "company_verified": bool(c.get("verified")),
         "status": "open", "created": datetime.now(timezone.utc)})
     return {"id": str(result.inserted_id)}
 
@@ -1601,6 +1609,8 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    d["_id"].generation_time, d.get("views"), d.get("likes"), sc, dist))
             items[-1]["rating"] = d.get("rating_avg")
             items[-1]["rating_count"] = d.get("rating_count", 0)
+            items[-1]["verified"] = bool(d.get("verified"))
+            items[-1]["jobs_done"] = d.get("jobs_done", 0)
     if kind in ("all", "person"):
         flt = {"profile.listed": True, "profile.headline": {"$nin": ["", None]}, "hidden": {"$ne": True}}
         if mail_enabled():
@@ -1620,6 +1630,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
                                    p.get("bio", ""), place,
                                    feed_image(u.get("photo"), f"/img/u/{u['username']}"),
                                    u["_id"].generation_time, u.get("views"), u.get("likes"), sc))
+            items[-1]["verified"] = bool(u.get("verified"))
     if kind in ("all", "job"):
         flt = {"status": "open", "hidden": {"$ne": True}}
         if words:
@@ -1633,6 +1644,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
             items.append(feed_item("job", str(j["_id"]), f"c:{j['company']}", j["title"], sub,
                                    j["description"], place, None, j["created"], j.get("views"),
                                    j.get("likes"), sc))
+            items[-1]["verified"] = bool(j.get("company_verified"))
 
     items.sort(key=lambda i: i["_score"], reverse=True)
     # Take turns between owners so one busy account cannot fill the whole screen.
@@ -1713,6 +1725,8 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.reviews.delete_many({"slug": {"$in": slugs}})
         await db.saves.delete_many({"kind": "business", "ref": {"$in": slugs}})
         await db.reports.delete_many({"kind": "b", "ref": {"$in": slugs}})
+        await db.requests.delete_many({"slug": {"$in": slugs}})
+        await db.trust_requests.delete_many({"kind": "b", "ref": {"$in": slugs}})
         await db.businesses.delete_many({"owner": uid})
     # companies they own, with their jobs, applications and letters
     for c in [c async for c in db.companies.find({"owner": uid}, {"_id": 1})]:
@@ -1722,6 +1736,7 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
             await db.saves.delete_many({"kind": "job", "ref": {"$in": [str(j) for j in job_ids]}})
             await db.jobs.delete_many({"_id": {"$in": job_ids}})
         await db.company_letters.delete_many({"company": c["_id"]})
+        await db.trust_requests.delete_many({"kind": "c", "ref": str(c["_id"])})
         await db.companies.delete_one({"_id": c["_id"]})
     await db.companies.update_many({"members.user": uid}, {"$pull": {"members": {"user": uid}}})
     # reviews they wrote (and the averages they were part of)
@@ -1735,8 +1750,9 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
         await db.messages.delete_many({"conv": {"$in": conv_ids}})
         await db.conversations.delete_many({"_id": {"$in": conv_ids}})
     await db.applications.delete_many({"applicant": uid})
-    for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications", "audit"):
+    for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications", "audit", "trust_requests"):
         await db[coll].delete_many({"user": uid})
+    await db.requests.delete_many({"customer": uid})
     await db.reports.delete_many({"by": uid})
     await db.letters.delete_many({"owner": uid})
     await db.users.delete_one({"_id": uid})
@@ -1777,7 +1793,7 @@ async def list_reviews(slug: str, skip: int = Query(0, ge=0, le=5000), user=Depe
     rows = [r async for r in db.reviews.find({"slug": slug, "hidden": {"$ne": True}}).sort("at", -1).skip(skip).limit(20)]
     names = {u["_id"]: u async for u in db.users.find({"_id": {"$in": [r["user"] for r in rows]}}, {"username": 1, "profile.full_name": 1})}
     items = [{"id": str(r["_id"]), "rating": r["rating"], "text": r["text"], "at": r["at"].isoformat(),
-              "edited": bool(r.get("edited")), "name": display_name(names[r["user"]]) if r["user"] in names else "Former user",
+              "edited": bool(r.get("edited")), "verified_job": bool(r.get("verified_job")), "name": display_name(names[r["user"]]) if r["user"] in names else "Former user",
               "mine": bool(user and r["user"] == user["_id"])} for r in rows]
     mine = None
     if user:
@@ -1799,10 +1815,12 @@ async def save_review(slug: str, data: ReviewIn, user=Depends(current_user)):
     if existing and existing.get("hidden"):
         raise HTTPException(403, "Your review was removed by a moderator")
     text = data.text.strip()
+    # a review is marked "verified job" when the business marked this person's request as done
+    verified_job = await db.requests.count_documents({"slug": slug, "customer": user["_id"], "status": "done"}) > 0
     if existing:
-        await db.reviews.update_one({"_id": existing["_id"]}, {"$set": {"rating": data.rating, "text": text, "edited": True, "edited_at": now}})
+        await db.reviews.update_one({"_id": existing["_id"]}, {"$set": {"rating": data.rating, "text": text, "edited": True, "edited_at": now, "verified_job": verified_job}})
     else:
-        await db.reviews.insert_one({"slug": slug, "user": user["_id"], "rating": data.rating, "text": text, "at": now})
+        await db.reviews.insert_one({"slug": slug, "user": user["_id"], "rating": data.rating, "text": text, "at": now, "verified_job": verified_job})
     await refresh_rating(slug)
     if not existing:
         await notify(biz["owner"], f"New {data.rating}★ review on your page", f"/b/{slug}")
@@ -2063,3 +2081,8 @@ async def resend_verification(user=Depends(current_user)):
 # ---------- Spaces: one login, many accounts (code in spaces.py) ----------
 from spaces import router as spaces_router  # noqa: E402  (must come last: it imports names from this file)
 app.include_router(spaces_router)
+
+
+# ---------- Trust: verified badges and work requests (code in trust.py) ----------
+from trust import router as trust_router  # noqa: E402
+app.include_router(trust_router)
