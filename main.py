@@ -44,6 +44,7 @@ async def indexes():
     await db.company_letters.create_index([("company", 1), ("from", 1)])
     await db.companies.create_index("members.user")
     await db.jobs.create_index("company")
+    await db.jobs.create_index("owner")
     await db.jobs.create_index([("status", 1), ("_id", -1)])
     await db.applications.create_index([("job", 1), ("applicant", 1)], unique=True)
     await db.applications.create_index("applicant")
@@ -1158,12 +1159,16 @@ def job_out(j):
     return {"id": str(j["_id"]), "title": j["title"], "description": j["description"],
             "city": j["city"], "state": j["state"], "type": j["type"], "pay": j["pay"],
             "status": j["status"], "company_name": j["company_name"],
-            "created": j["created"].isoformat(), "company_verified": bool(j.get("company_verified"))}
+            "created": j["created"].isoformat(), "company_verified": bool(j.get("company_verified")),
+            "poster": "person" if j.get("owner") else "company", "page": j.get("page")}
 
 
 async def admin_job(jid: str, user):
+    """The job and its company. A job posted by a person or business has no company: then the second value is None."""
     job = await db.jobs.find_one({"_id": oid(jid)})
-    company = job and await hr_company(job["company"], user)
+    if job and job.get("owner") and job["owner"] == user["_id"]:
+        return job, None
+    company = job and job.get("company") and await hr_company(job["company"], user)
     if not job or not company:
         raise HTTPException(404, "Job not found")
     return job, company
@@ -1171,7 +1176,10 @@ async def admin_job(jid: str, user):
 
 async def admin_application(aid: str, user):
     app_doc = await db.applications.find_one({"_id": oid(aid)})
-    company = app_doc and await hr_company(app_doc["company"], user)
+    job = app_doc and await db.jobs.find_one({"_id": app_doc["job"]}, {"owner": 1})
+    if app_doc and job and job.get("owner") and job["owner"] == user["_id"]:
+        return app_doc, None
+    company = app_doc and app_doc.get("company") and await hr_company(app_doc["company"], user)
     if not app_doc or not company:
         raise HTTPException(404, "Application not found")
     return app_doc, company
@@ -1229,11 +1237,18 @@ async def search_jobs(q: str = Query("", max_length=60), city: str = Query("", m
 
 
 @app.get("/jobs/{jid}")
-async def get_job(jid: str):
+async def get_job(jid: str, request: Request):
+    user = await optional_user(await _optional_bearer(request))
     job = await db.jobs.find_one_and_update({"_id": oid(jid), "hidden": {"$ne": True}}, {"$inc": {"views": 1}})
     if not job:
         raise HTTPException(404, "Job not found")
-    return job_out(job)
+    out = job_out(job)
+    out["mine"] = bool(user and job.get("owner") == user["_id"])
+    out["applied"] = bool(user and await db.applications.find_one({"job": job["_id"], "applicant": user["_id"]}, {"_id": 1}))
+    me = user and await db.users.find_one({"_id": user["_id"]}, {"cv": 1})
+    cv = (me or {}).get("cv") or {}
+    out["has_cv"] = bool(cv.get("experience") or cv.get("education"))
+    return out
 
 
 @app.post("/jobs/{jid}/apply")
@@ -1243,7 +1258,9 @@ async def apply_for_job(jid: str, data: Apply, user=Depends(current_user)):
         raise HTTPException(404, "Job not found")
     if job["status"] != "open":
         raise HTTPException(409, "This job is closed")
-    if await db.companies.find_one({"_id": job["company"], "members": {
+    if job.get("owner") == user["_id"]:
+        raise HTTPException(409, "You cannot apply for your own job")
+    if job.get("company") and await db.companies.find_one({"_id": job["company"], "members": {
             "$elemMatch": {"user": user["_id"], "status": "active"}}}):
         raise HTTPException(409, "You already belong to this company")
     p = user.get("profile", {})
@@ -1263,7 +1280,9 @@ async def apply_for_job(jid: str, data: Apply, user=Depends(current_user)):
             "snapshot": snapshot})
     except DuplicateKeyError:
         raise HTTPException(409, "You have already applied for this job")
-    company = await db.companies.find_one({"_id": job["company"]}, {"owner": 1, "members": 1})
+    if job.get("owner"):
+        await notify(job["owner"], f"{display_name(user)} applied for {job['title']}", f"/jobs/mine/{job['_id']}")
+    company = job.get("company") and await db.companies.find_one({"_id": job["company"]}, {"owner": 1, "members": 1})
     if company:
         hr = {company["owner"]} | {m["user"] for m in company["members"]
                                    if m["status"] == "active" and m.get("role") == "hr"}
@@ -1317,6 +1336,10 @@ async def hire_applicant(aid: str, user=Depends(current_user)):
     a, company = await admin_application(aid, user)
     if a["status"] == "hired":
         raise HTTPException(409, "This person is already hired")
+    if company is None:  # a person or business hiring directly: no company to invite them to
+        await db.applications.update_one({"_id": a["_id"]}, {"$set": {"status": "hired"}})
+        await notify(a["applicant"], f"You were chosen for {a['job_title']} by {a['company_name']}. They will contact you.", "/applications")
+        return {"invited": False}
     already = any(m["user"] == a["applicant"] for m in company["members"])
     if not already:
         if len(company["members"]) >= 50:
@@ -1854,6 +1877,11 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     if conv_ids:
         await db.messages.delete_many({"conv": {"$in": conv_ids}})
         await db.conversations.delete_many({"_id": {"$in": conv_ids}})
+    mine_jobs = [j["_id"] async for j in db.jobs.find({"owner": uid}, {"_id": 1})]
+    if mine_jobs:
+        await db.applications.delete_many({"job": {"$in": mine_jobs}})
+        await db.saves.delete_many({"kind": "job", "ref": {"$in": [str(j) for j in mine_jobs]}})
+        await db.jobs.delete_many({"_id": {"$in": mine_jobs}})
     await db.applications.delete_many({"applicant": uid})
     for coll in ("likes", "saves", "notifications", "devices", "resets", "verifications", "audit", "trust_requests"):
         await db[coll].delete_many({"user": uid})
@@ -2233,3 +2261,7 @@ app.include_router(calls_router)
 # ---------- Discover: CVs, listings and the new feed (code in discover.py) ----------
 from discover import router as discover_router  # noqa: E402
 app.include_router(discover_router)
+
+# ---------- Hiring by people and businesses (code in hiring.py) ----------
+from hiring import router as hiring_router  # noqa: E402
+app.include_router(hiring_router)

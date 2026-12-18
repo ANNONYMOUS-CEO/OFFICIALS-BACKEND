@@ -72,3 +72,8 @@ the Windows installer, camera QR scanning, speed under load and screen readers h
 - Person and business pages: header with one-tap Call / WhatsApp / Message / Email / Website / Directions / Share, all social links in one row, tabs (Products and services, About, Portfolio, Reviews, QR code).
 - Profiles gained WhatsApp, Instagram, Facebook, TikTok, LinkedIn and X handles (WhatsApp follows the "show my phone" switch).
 - Listings can be reported (admin sees them and can hide or restore; hidden listings vanish from feed, pages and search).
+
+## Hiring and jobs (Dec 2026) - built, pushed
+- Anyone (person or business page) can post a job: /jobs/new; see and manage them at /jobs/mine; applicants with filters (new, shortlisted, hired, not selected); "Choose this person" tells the applicant. Companies keep their own flow, now using the same applicant screen.
+- Jobs list and job page restyled; apply form warns when there is no CV; applied state is remembered.
+- Backend: POST/GET /me/jobs; jobs have an owner when not posted by a company.
