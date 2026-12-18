@@ -49,3 +49,11 @@ Stack: Next.js + Capacitor (web, Android, iOS, tablet), Electron (Windows), Fast
 ## What is not proven yet
 Everything is tested against mocks (fake database, fake email, fake Cloudinary). Real MongoDB, real email, real Cloudinary, real phones,
 the Windows installer, camera QR scanning, speed under load and screen readers have not been tested.
+
+## Feed and discovery rework (Dec 2026) - built, pushed
+- Home feed has a three-way sliding switch: Find talent (CV cards), Shop and buy (shops and products), Hire a service (walk in / comes to you / online).
+- Location bar shows the place being used in bold; base address (saved to account) vs current location (GPS, asked only on tap); distance in km on every card.
+- CV card on/off (/cvcard), CV viewer with PDF/JPG download and call (/cv/{username}); the owner is told who, where and when (/cvviews).
+- Listings with photos, price, likes, comments (/listings, /listing/{id}); seller pages show listings.
+- Test users: backend/seed_test_data.py (add) and --remove (delete); details in TEST_USERS.md.
+- Next section (agreed order): purpose-based navigation and account hub; richer seller page; listing reports.

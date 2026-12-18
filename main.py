@@ -66,6 +66,11 @@ async def indexes():
     await db.company_links.create_index([("company", 1), ("user", 1), ("type", 1)])
     await db.company_links.create_index("user")
     await db.calls.create_index([("caller", 1), ("status", 1)])
+    await db.listings.create_index([("status", 1), ("type", 1), ("_id", -1)])
+    await db.listings.create_index("owner")
+    await db.listing_comments.create_index([("listing", 1), ("_id", -1)])
+    await db.cv_events.create_index([("owner", 1), ("_id", -1)])
+    await db.users.create_index([("cv_public", 1)])
     await db.calls.create_index([("callee", 1), ("status", 1)])
     await db.calls.create_index([("conv", 1), ("_id", -1)])
     await db.personal_docs.create_index([("user", 1), ("created", -1)])
@@ -489,6 +494,8 @@ class BusinessIn(BaseModel):
     tiktok: str = Field("", pattern=HANDLE)
     x: str = Field("", pattern=HANDLE)
     logo: str | None = Field(None, max_length=60_000)
+    offer: str = Field("products", pattern="^(products|services)$")
+    service_modes: list[str] = Field(default_factory=list, max_length=3)
     items: list[Item] = Field(default_factory=list, max_length=12)
     lat: float | None = Field(None, ge=-90, le=90)
     lng: float | None = Field(None, ge=-180, le=180)
@@ -579,6 +586,10 @@ async def delete_business(slug: str, user=Depends(current_user)):
     for coll in ("follows", "announcements", "biz_docs"):
         await db[coll].delete_many({"slug": slug})
     await db.brands.delete_many({"space": f"business:{slug}"})
+    for lid in [x["_id"] async for x in db.listings.find({"business": slug}, {"_id": 1})]:
+        await db.listing_comments.delete_many({"listing": lid})
+        await drop_images(prefix=f"officials/l/{lid}")
+    await db.listings.delete_many({"business": slug})
     await drop_images(prefix=f"officials/b/{slug}")
     return {"ok": True}
 
@@ -1704,7 +1715,7 @@ async def feed(kind: str = Query("all", pattern="^(all|business|person|job)$"),
 
 
 class LikeIn(BaseModel):
-    kind: str = Field(pattern="^(business|person|job)$")
+    kind: str = Field(pattern="^(business|person|job|listing)$")
     id: str = Field(min_length=1, max_length=60)
 
 
@@ -1712,7 +1723,9 @@ def like_target(kind, ref):
     if kind == "business":
         return db.businesses, {"slug": ref}
     if kind == "person":
-        return db.users, {"username": ref, "profile.listed": True}
+        return db.users, {"username": ref, "$or": [{"profile.listed": True}, {"cv_public": True}]}
+    if kind == "listing":
+        return db.listings, {"_id": oid(ref), "status": "active"}
     return db.jobs, {"_id": oid(ref), "status": "open"}
 
 
@@ -1786,6 +1799,13 @@ async def delete_account(data: DeleteMe, user=Depends(current_user)):
     await db.portfolio.delete_many({"user": uid})
     await db.company_links.delete_many({"user": uid})
     await db.calls.delete_many({"$or": [{"caller": uid}, {"callee": uid}]})
+    for lid in [x["_id"] async for x in db.listings.find({"owner": uid}, {"_id": 1})]:
+        await db.listing_comments.delete_many({"listing": lid})
+        await drop_images(prefix=f"officials/l/{lid}")
+    await db.listings.delete_many({"owner": uid})
+    await db.listing_comments.delete_many({"user": uid})
+    await db.cv_files.delete_one({"_id": uid})
+    await db.cv_events.delete_many({"$or": [{"owner": uid}, {"viewer": uid}]})
     await db.personal_docs.delete_many({"user": uid})
     await db.id_cards.delete_many({"user": uid})
     # reviews they wrote (and the averages they were part of)
@@ -1895,6 +1915,8 @@ async def saved_target(kind, ref):
         return await db.businesses.find_one({"slug": ref, **ok})
     if kind == "person":
         return await db.users.find_one({"username": ref, **ok})
+    if kind == "listing":
+        return await db.listings.find_one({"_id": oid(ref), "status": "active"})
     return await db.jobs.find_one({"_id": oid(ref), "status": "open", **ok})
 
 
@@ -2171,3 +2193,7 @@ app.include_router(links_router)
 # ---------- In-app calls (code in calls.py) ----------
 from calls import router as calls_router  # noqa: E402
 app.include_router(calls_router)
+
+# ---------- Discover: CVs, listings and the new feed (code in discover.py) ----------
+from discover import router as discover_router  # noqa: E402
+app.include_router(discover_router)
