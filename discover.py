@@ -370,12 +370,15 @@ async def _seller(d):
     return {"kind": "person", "username": (u or {}).get("username"), "name": p.get("full_name") or (u or {}).get("username", "Deleted user"),
             "verified": bool((u or {}).get("verified")), "photo": M.feed_image((u or {}).get("photo"), f"/img/u/{(u or {}).get('username')}"),
             "city": (u or {}).get("base", {}).get("city", ""), "phone": p.get("phone") if p.get("show_phone") else "",
-            "website": p.get("website"), "page": f"/u/{(u or {}).get('username')}"}
+            "website": p.get("website"), "page": f"/u/{(u or {}).get('username')}",
+            "whatsapp": (p.get("whatsapp") or "").replace("+", "").replace(" ", "") if p.get("show_phone") else "",
+            "instagram": p.get("instagram", ""), "facebook": p.get("facebook", ""), "tiktok": p.get("tiktok", ""), "x": p.get("x", ""),
+            "linkedin": p.get("linkedin", "")}
 
 
 @router.get("/listings/{lid}")
 async def listing_detail(lid: str, user=Depends(M.optional_user)):
-    d = await M.db.listings.find_one_and_update({"_id": M.oid(lid), "status": "active"}, {"$inc": {"views": 1}})
+    d = await M.db.listings.find_one_and_update({"_id": M.oid(lid), "status": "active", "hidden": {"$ne": True}}, {"$inc": {"views": 1}})
     if not d:
         raise HTTPException(404, "This listing is not available")
     liked = saved = False
@@ -393,12 +396,12 @@ async def person_listings(username: str):
     u = await M.db.users.find_one({"username": username, "hidden": {"$ne": True}}, {"_id": 1})
     if not u:
         raise HTTPException(404, "No such page")
-    return [_row(d) async for d in M.db.listings.find({"owner": u["_id"], "business": None, "status": "active"}).sort("_id", -1).limit(MAX_LISTINGS)]
+    return [_row(d) async for d in M.db.listings.find({"owner": u["_id"], "business": None, "status": "active", "hidden": {"$ne": True}}).sort("_id", -1).limit(MAX_LISTINGS)]
 
 
 @router.get("/b/{slug}/listings")
 async def business_listings(slug: str):
-    return [_row(d) async for d in M.db.listings.find({"business": slug, "status": "active"}).sort("_id", -1).limit(MAX_LISTINGS)]
+    return [_row(d) async for d in M.db.listings.find({"business": slug, "status": "active", "hidden": {"$ne": True}}).sort("_id", -1).limit(MAX_LISTINGS)]
 
 
 # ---------- comments ----------
@@ -416,7 +419,7 @@ async def comments(lid: str, user=Depends(M.optional_user)):
 @router.post("/listings/{lid}/comments", dependencies=[M.limit("lcomment", 60, 3600)])
 async def add_comment(lid: str, data: CommentIn, user=Depends(M.current_user)):
     M.require_verified(user)
-    d = await M.db.listings.find_one({"_id": M.oid(lid), "status": "active"}, {"owner": 1, "title": 1})
+    d = await M.db.listings.find_one({"_id": M.oid(lid), "status": "active", "hidden": {"$ne": True}}, {"owner": 1, "title": 1})
     if not d:
         raise HTTPException(404, "This listing is not available")
     if await M.db.listing_comments.count_documents({"listing": d["_id"], "user": user["_id"], "created": {"$gt": now() - timedelta(hours=1)}}) >= 5:
@@ -523,7 +526,7 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
                 _dist(lat, lng, d.get("location")), hay, rating=d.get("rating_avg"), rating_count=d.get("rating_count", 0),
                 verified=bool(d.get("verified")), modes=d.get("service_modes", []), like_kind="business")
         # listings
-        lands = [{"status": "active", "type": "service" if want_service else "product"}]
+        lands = [{"status": "active", "hidden": {"$ne": True}, "type": "service" if want_service else "product"}]
         if words:
             lands.append(_any(words, ["title", "description", "category", "city", "state"]))
         if category.strip():

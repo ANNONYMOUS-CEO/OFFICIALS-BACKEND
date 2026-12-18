@@ -117,6 +117,12 @@ class Profile(BaseModel):
     location: str = Field("", max_length=100)
     phone: str = Field("", max_length=20)
     website: HttpUrl | None = None
+    whatsapp: str = Field("", max_length=20, pattern=r"^[0-9+ ]*$")
+    instagram: str = Field("", max_length=40, pattern=r"^[A-Za-z0-9_.]*$")
+    facebook: str = Field("", max_length=60, pattern=r"^[A-Za-z0-9_.\-]*$")
+    tiktok: str = Field("", max_length=40, pattern=r"^[A-Za-z0-9_.]*$")
+    linkedin: str = Field("", max_length=60, pattern=r"^[A-Za-z0-9_.\-]*$")
+    x: str = Field("", max_length=30, pattern=r"^[A-Za-z0-9_]*$")
     show_location: bool = False
     show_phone: bool = False
     listed: bool = False  # opt in to appear in the public feed
@@ -279,10 +285,13 @@ async def public(username: str):
     if not user:
         raise HTTPException(404, "No such page")
     p = dict(user["profile"])
+    if not p.get("show_phone", False):
+        p.pop("whatsapp", None)  # a WhatsApp number is a phone number: same privacy switch
     for field in ("phone", "location"):
         if not p.pop(f"show_{field}", False):
             p.pop(field, None)
-    return {"username": username, "profile": p, "photo": user.get("photo"), "verified": bool(user.get("verified"))}
+    return {"username": username, "profile": p, "photo": user.get("photo"), "verified": bool(user.get("verified")),
+            "cv_on": bool(user.get("cv_public")), "base_city": (user.get("base") or {}).get("city", "")}
 
 
 # ---------- CV and letters ----------
@@ -635,7 +644,7 @@ async def report_business(slug: str, data: Report):
 
 
 # ---------- Reports and moderation ----------
-TARGETS = {"b": ("businesses", "slug"), "u": ("users", "username"), "jobs": ("jobs", "_id"), "r": ("reviews", "_id")}
+TARGETS = {"b": ("businesses", "slug"), "u": ("users", "username"), "jobs": ("jobs", "_id"), "r": ("reviews", "_id"), "l": ("listings", "_id")}
 
 
 def is_admin(user) -> bool:
@@ -657,7 +666,7 @@ def target_filter(kind: str, ref: str):
 
 
 class ReportIn(BaseModel):
-    kind: str = Field(pattern="^(b|u|jobs|r)$")
+    kind: str = Field(pattern="^(b|u|jobs|r|l)$")
     ref: str = Field(min_length=1, max_length=60)
     reason: str = Field(min_length=3, max_length=500)
 
@@ -674,6 +683,8 @@ async def create_report(data: ReportIn, user=Depends(current_user)):
         raise HTTPException(422, "You cannot report your own page")
     if data.kind == "r" and target["user"] == user["_id"]:
         raise HTTPException(422, "You cannot report your own review")
+    if data.kind == "l" and target.get("owner") == user["_id"]:
+        raise HTTPException(422, "You cannot report your own listing")
     await db.reports.update_one(
         {"kind": data.kind, "ref": data.ref, "by": user["_id"], "status": "open"},
         {"$setOnInsert": {"reason": data.reason, "at": datetime.now(timezone.utc)}}, upsert=True)
@@ -685,6 +696,8 @@ async def target_title(kind, doc):
         return doc["name"]
     if kind == "u":
         return (doc.get("profile") or {}).get("full_name") or doc["username"]
+    if kind == "l":
+        return f"Listing: {doc['title']} (by {doc.get('by', '')})"
     if kind == "r":
         return f"{doc['rating']}★ review of {doc['slug']}: {doc['text'][:80]}"
     return f"{doc['title']} ({doc.get('company_name', '')})"
@@ -713,7 +726,7 @@ async def admin_reports(admin=Depends(admin_user)):
 
 
 class Decision(BaseModel):
-    kind: str = Field(pattern="^(b|u|jobs|r)$")
+    kind: str = Field(pattern="^(b|u|jobs|r|l)$")
     ref: str = Field(min_length=1, max_length=60)
     action: str = Field(pattern="^(dismiss|hide|restore)$")
 

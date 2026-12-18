@@ -67,3 +67,8 @@ the Windows installer, camera QR scanning, speed under load and screen readers h
 - The original hero ("Find anyone. Hire anyone. Run everything.") is back on the home page, with search inside it; the three-way switch sits right under it.
 - Git tag `design-v1-before-feed-rework` marks the old interface in both repos (restore with `git checkout design-v1-before-feed-rework`).
 - Test data: GitHub Actions "Test data" (add/remove) or Render env SEED_TEST_DATA=1 / remove.
+
+## Seller and profile pages (Dec 2026) - built, pushed
+- Person and business pages: header with one-tap Call / WhatsApp / Message / Email / Website / Directions / Share, all social links in one row, tabs (Products and services, About, Portfolio, Reviews, QR code).
+- Profiles gained WhatsApp, Instagram, Facebook, TikTok, LinkedIn and X handles (WhatsApp follows the "show my phone" switch).
+- Listings can be reported (admin sees them and can hide or restore; hidden listings vanish from feed, pages and search).
