@@ -151,8 +151,10 @@ def connect():
     return MongoClient(url)[os.environ.get("DB_NAME", "officials")]
 
 
-def add(db):
+def add(db, quiet=False):
     if db.users.count_documents({"seed": TAG}):
+        if quiet:
+            return None
         sys.exit("Test data is already there. Run with --remove first if you want a fresh set.")
     docs = build()
     for coll, rows in docs.items():
@@ -201,6 +203,23 @@ def remove(db):
         kill(coll, flt)
     kill("users", {"_id": {"$in": uids}})
     return n
+
+
+def run_from_env():
+    """Used by the server at start-up. SEED_TEST_DATA=1 adds the test data (once), SEED_TEST_DATA=remove deletes it.
+    Never raises: a problem here must not stop the app from starting."""
+    mode = (os.environ.get("SEED_TEST_DATA") or "").strip().lower()
+    if mode not in ("1", "true", "yes", "add", "remove"):
+        return "off"
+    try:
+        db = connect()
+        if mode == "remove":
+            n = remove(db)
+            return "test data removed: " + (", ".join(f"{v} {k}" for k, v in sorted(n.items())) or "nothing was there")
+        docs = add(db, quiet=True)
+        return "test data already present" if docs is None else "test data added: " + ", ".join(f"{len(v)} {k}" for k, v in docs.items() if v)
+    except BaseException as e:  # noqa: BLE001 - includes SystemExit from connect()
+        return f"test data step skipped: {e}"
 
 
 if __name__ == "__main__":

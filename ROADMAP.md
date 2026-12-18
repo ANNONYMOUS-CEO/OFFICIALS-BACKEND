@@ -62,3 +62,8 @@ the Windows installer, camera QR scanning, speed under load and screen readers h
 - After sign-up, /welcome asks "What do you want to do here?" (find work, hire, sell/offer, buy/find a service, run a company). Multi-select, skippable, changeable.
 - The account page shows step-by-step "start here" lists and only the tools for the chosen purposes; everything else sits under "More".
 - Backend: PUT /me/goals, goals returned by /me.
+
+## Home merge and test-data automation (Dec 2026)
+- The original hero ("Find anyone. Hire anyone. Run everything.") is back on the home page, with search inside it; the three-way switch sits right under it.
+- Git tag `design-v1-before-feed-rework` marks the old interface in both repos (restore with `git checkout design-v1-before-feed-rework`).
+- Test data: GitHub Actions "Test data" (add/remove) or Render env SEED_TEST_DATA=1 / remove.

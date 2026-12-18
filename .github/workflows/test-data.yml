@@ -1,0 +1,30 @@
+# Adds or removes the Officials test users from your database, from GitHub, with one click.
+# Setup (once): repo Settings > Secrets and variables > Actions > New repository secret
+#   MONGODB_URL  = your Atlas connection string (you type the password yourself)
+#   DB_NAME      = officials
+# Run: Actions tab > "Test data" > Run workflow > choose add or remove.
+name: Test data
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "add = create the test users, remove = delete them"
+        type: choice
+        options: [add, remove]
+        default: add
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pymongo bcrypt pillow
+      - name: Run
+        env:
+          MONGODB_URL: ${{ secrets.MONGODB_URL }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          if [ "$ACTION" = "remove" ]; then python seed_test_data.py --remove; else python seed_test_data.py; fi

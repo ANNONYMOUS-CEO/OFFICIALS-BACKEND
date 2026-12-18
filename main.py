@@ -25,6 +25,14 @@ async def health():
 
 
 @app.on_event("startup")
+async def seed_if_asked():
+    """Optional: set SEED_TEST_DATA=1 on Render to load the test users, =remove to delete them. Leave it empty in real use."""
+    if (os.environ.get("SEED_TEST_DATA") or "").strip():
+        import asyncio, seed_test_data
+        print("[seed]", await asyncio.to_thread(seed_test_data.run_from_env))
+
+
+@app.on_event("startup")
 async def indexes():
     await db.users.create_index("email", unique=True)
     await db.users.create_index("username", unique=True)
