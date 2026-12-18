@@ -57,3 +57,8 @@ the Windows installer, camera QR scanning, speed under load and screen readers h
 - Listings with photos, price, likes, comments (/listings, /listing/{id}); seller pages show listings.
 - Test users: backend/seed_test_data.py (add) and --remove (delete); details in TEST_USERS.md.
 - Next section (agreed order): purpose-based navigation and account hub; richer seller page; listing reports.
+
+## Purpose-based navigation (Dec 2026) - built, pushed
+- After sign-up, /welcome asks "What do you want to do here?" (find work, hire, sell/offer, buy/find a service, run a company). Multi-select, skippable, changeable.
+- The account page shows step-by-step "start here" lists and only the tools for the chosen purposes; everything else sits under "More".
+- Backend: PUT /me/goals, goals returned by /me.

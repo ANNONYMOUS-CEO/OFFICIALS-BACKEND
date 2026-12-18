@@ -240,7 +240,22 @@ async def me(user=Depends(current_user)):
     return {"username": user["username"], "profile": user["profile"], "is_admin": is_admin(user),
             "photo": user.get("photo"), "account_type": user.get("account_type", "individual"),
             "email_verified": bool(user.get("email_verified")), "verification_required": mail_enabled(),
-            "verified": bool(user.get("verified"))}
+            "verified": bool(user.get("verified")), "goals": user.get("goals", [])}
+
+
+GOALS = ("work", "hire", "sell", "buy", "company")
+
+
+class GoalsIn(BaseModel):
+    goals: list[str] = Field(default_factory=list, max_length=5)
+
+
+@app.put("/me/goals")
+async def set_goals(data: GoalsIn, user=Depends(current_user)):
+    """What the person came here to do. Only used to show the right tools first; nothing is locked."""
+    clean = [g for i, g in enumerate(data.goals) if g in GOALS and g not in data.goals[:i]]
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"goals": clean}})
+    return {"goals": clean}
 
 
 @app.put("/me")
