@@ -77,3 +77,7 @@ the Windows installer, camera QR scanning, speed under load and screen readers h
 - Anyone (person or business page) can post a job: /jobs/new; see and manage them at /jobs/mine; applicants with filters (new, shortlisted, hired, not selected); "Choose this person" tells the applicant. Companies keep their own flow, now using the same applicant screen.
 - Jobs list and job page restyled; apply form warns when there is no CV; applied state is remembered.
 - Backend: POST/GET /me/jobs; jobs have an owner when not posted by a company.
+
+## Full test pass with the test users (Dec 2026)
+- Ran the real backend with the seeded test data and drove the real screens: anonymous feed (3 modes, images, search), listing and seller pages, CV open/download and owner notification, job post/apply/choose, comments, goals, listings create/edit/pause/delete, CV file upload, messages. No server errors, no page errors, no broken images.
+- Fixed from it: phone home screen pushed cards below the fold (hero and location bar now compact on phones); jobs search voice button overflowed.
