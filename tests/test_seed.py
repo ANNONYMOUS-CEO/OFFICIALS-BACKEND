@@ -16,9 +16,9 @@ def login(u):
     return {"Authorization": "Bearer " + r.json()["token"]}
 users = [p[0] for p in seed.PEOPLE]
 tokens = {u: login(u) for u in users}
-ok("all test users can sign in with the shared password", len(tokens) == 13)
-ok("emails are unique and accepted by the login form", len({f"{u}.test@example.com" for u in users}) == 13)
-ok("the CV mode shows exactly the people who switched it on", {i["id"] for i in c.get("/discover?mode=cv&limit=30").json()["items"]} == {"adaobi", "ibrahimdev", "chioma" + "acc", "graceclinic"})
+ok("all test users can sign in with the shared password", len(tokens) == 20)
+ok("emails are unique and accepted by the login form", len({f"{u}.test@example.com" for u in users}) == 20)
+ok("the CV mode shows exactly the people who switched it on", {i["id"] for i in c.get("/discover?mode=cv&limit=30").json()["items"]} == {"adaobi", "ibrahimdev", "chiomaacc", "graceclinic", "chefnaomi", "hrmonday", "teachjoy", "driverlawal", "tailorbisi", "salesfatima"})
 r = c.get("/discover?mode=business&limit=30").json()
 ok("business mode has the two shops and four products", sum(i["kind"] == "business" for i in r["items"]) == 2 and sum(i["kind"] == "listing" for i in r["items"]) == 4)
 r = c.get("/discover?mode=service&limit=30").json()

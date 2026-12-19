@@ -12,8 +12,8 @@ S.connect = lambda: db
 os.environ["SEED_TEST_DATA"] = ""
 ck("off when variable empty", S.run_from_env() == "off" and db.users.count_documents({}) == 0)
 os.environ["SEED_TEST_DATA"] = "1"
-r = S.run_from_env(); ck("adds once", r.startswith("test data added") and db.users.count_documents({"seed": S.TAG}) == 13)
-ck("second start does not duplicate or fail", S.run_from_env() == "test data already present" and db.users.count_documents({}) == 13)
+r = S.run_from_env(); ck("adds once", r.startswith("test data added") and db.users.count_documents({"seed": S.TAG}) == 20)
+ck("second start does not duplicate or fail", S.run_from_env() == "test data already present" and db.users.count_documents({}) == 20)
 db.users.insert_one({"_id": "real", "email": "real@x.co", "username": "real"})
 os.environ["SEED_TEST_DATA"] = "remove"
 r = S.run_from_env(); ck("remove deletes only test data", r.startswith("test data removed") and db.users.count_documents({}) == 1 and db.users.find_one({"_id": "real"}))

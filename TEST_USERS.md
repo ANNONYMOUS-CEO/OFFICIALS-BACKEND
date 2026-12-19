@@ -17,7 +17,14 @@ They exist only after you run `python seed_test_data.py` (see the top of that fi
 | Emeka Nwosu | `techhubng.test@example.com` | Business account. TechHub Abuja (shop) |
 | Halima Yusuf | `cleanpro.test@example.com` | Business account. CleanPro Services (service page) |
 | Segun Alabi | `acmeowner.test@example.com` | Company owner. Acme Works Ltd |
+| Officials Admin | `officialsadmin.test@example.com` | **Admin.** Sees reports, hides listings and jobs (needs `ADMIN_EMAILS` to include this email) |
+| Naomi Gyang | `chefnaomi.test@example.com` | CV on. Caterer and baker, Jos |
+| Monday Akwayi | `hrmonday.test@example.com` | CV on. HR officer and lecturer, Abuja |
+| Joy Bako | `teachjoy.test@example.com` | CV on. Early-years teacher, Kaduna |
+| Lawal Garba | `driverlawal.test@example.com` | CV on. Professional driver, Abuja |
+| Bisi Ogunleye | `tailorbisi.test@example.com` | CV on. Fashion designer and tailor, Ibadan |
+| Fatima Bello | `salesfatima.test@example.com` | CV on. Sales executive, Kano |
 | Amina Sule | `staffamina.test@example.com` | Staff of Acme Works |
 | Peter Okoye | `staffpeter.test@example.com` | Staff of Acme Works |
 
-Test data added: 3 business pages, 10 listings (4 products, 6 services), 1 company with 2 staff. Email addresses use example.com, so no email is ever sent to a real person.
+Test data added: 20 users (all fictional), 3 business pages, 10 listings (4 products, 6 services), 3 open jobs posted by Bello Hassan, 1 company with 2 staff. Email addresses use example.com, so no email is ever sent to a real person.

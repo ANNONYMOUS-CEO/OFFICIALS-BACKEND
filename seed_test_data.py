@@ -25,7 +25,7 @@ NOW = datetime.now(timezone.utc)
 CITIES = {  # approximate city centres
     "Abuja": ("FCT", 9.0765, 7.3986), "Lagos": ("Lagos", 6.5244, 3.3792), "Kano": ("Kano", 12.0022, 8.5919),
     "Port Harcourt": ("Rivers", 4.8156, 7.0498), "Kaduna": ("Kaduna", 10.5105, 7.4165), "Ibadan": ("Oyo", 7.3775, 3.9470),
-    "Enugu": ("Enugu", 6.4584, 7.5464), "Lokoja": ("Kogi", 7.8023, 6.7333),
+    "Enugu": ("Enugu", 6.4584, 7.5464), "Lokoja": ("Kogi", 7.8023, 6.7333), "Jos": ("Plateau", 9.8965, 8.8583),
 }
 TINY = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
 
@@ -75,13 +75,26 @@ PEOPLE = [  # username, full name, account type, headline, skills, city, bio, cv
     ("acmeowner", "Segun Alabi", "company", "Managing director, Acme Works Ltd", "", "Lagos", "Company owner for testing company spaces.", False, []),
     ("staffamina", "Amina Sule", "individual", "Office administrator", "Admin, Filing", "Lagos", "Staff member at Acme Works.", False, []),
     ("staffpeter", "Peter Okoye", "individual", "Site engineer", "Civil works, Safety", "Lagos", "Staff member at Acme Works.", False, []),
+    ("officialsadmin", "Officials Admin", "individual", "Platform administrator (test)", "Moderation", "Abuja", "Admin account for testing reports and moderation.", False, []),
+    ("chefnaomi", "Naomi Gyang", "individual", "Caterer, baker and cook", "Baking, Catering, Cooking, Food safety", "Jos", "Ten years in hotel kitchens and events. Cakes, small chops and full event catering.", True,
+     [("Head Baker", "Hill View Resort", "2020-2025", "Daily bread and pastries for 80 guests"), ("Cook", "Station Kitchen", "2016-2020", "Lunch service and events")]),
+    ("hrmonday", "Monday Akwayi", "individual", "Human resource officer and lecturer", "HR management, Recruitment, Lecturing, ICT", "Abuja", "HR and administration, with a teaching background.", True,
+     [("HR Officer", "Greater Kpaduma University", "2023-2026", "Staff records, recruitment and interviews"), ("Lecturer", "College of Health Technology", "2016-2022", "Taught English and computer studies")]),
+    ("teachjoy", "Joy Bako", "individual", "Early-years teacher and records officer", "Child care, Lesson planning, Filing, Record keeping", "Kaduna", "Patient and organised, with home-tutoring and records experience.", True,
+     [("Home Tutor", "Private families", "2022-2025", "Homework support for primary pupils"), ("Storekeeper", "Corner Store", "2021-2022", "Stock and sales records")]),
+    ("driverlawal", "Lawal Garba", "individual", "Professional driver", "Driving, Vehicle checks, Route planning, Navigation", "Abuja", "Clean licence, 8 years driving staff and executives.", True,
+     [("Executive Driver", "Maitama Holdings", "2019-2025", "Daily executive transport and vehicle upkeep")]),
+    ("tailorbisi", "Bisi Ogunleye", "individual", "Fashion designer and tailor", "Sewing, Pattern making, Fashion design, Embroidery", "Ibadan", "Custom outfits for weddings and offices.", True,
+     [("Fashion Designer", "Bisi Couture", "2017-2025", "Bridal and office wear")]),
+    ("salesfatima", "Fatima Bello", "individual", "Sales executive", "Sales, Customer service, Negotiation, MS Office", "Kano", "Sales and customer care, retail and wholesale.", True,
+     [("Sales Executive", "Arewa Distributors", "2020-2025", "Grew accounts by 40 percent")]),
 ]
 COLORS = [(15, 107, 86), (201, 154, 46), (60, 90, 160), (160, 60, 90), (90, 60, 160), (40, 130, 150)]
 
 
 def build():
     """Returns {collection: [documents]} without touching any database."""
-    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments")}
+    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments", "jobs")}
     hashed = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt())
     ids = {}
     for i, (u, name, kind, head, skills, city, bio, cv, jobs) in enumerate(PEOPLE):
@@ -129,6 +142,12 @@ def build():
             "description": text, "category": cat, "photos": [picture(title, COLORS[col]), picture(title + " 2", COLORS[(col + 1) % len(COLORS)])], "modes": modes,
             "city": city, "state": st, "location": {"type": "Point", "coordinates": [round(lng + 0.02 * k, 4), round(lat - 0.01 * k, 4)]},
             "likes": k % 3, "views": 10 + k, "comments": 0, "created": NOW - timedelta(hours=k * 5)})
+    for t, d, c, typ, pay in [("Driver needed", "Drive our delivery van around Abuja on weekdays. Clean licence required.", "Abuja", "full-time", "NGN 120,000 monthly"),
+                              ("Shop assistant", "Serve customers and keep the stock book up to date.", "Abuja", "full-time", "NGN 90,000 monthly"),
+                              ("Event caterer (weekends)", "Cook and serve at weddings and parties.", "Jos", "part-time", "NGN 15,000 per event")]:
+        out["jobs"].append({"_id": ObjectId(), "seed": TAG, "owner": ids["bellohr"], "company": None, "title": t, "description": d, "city": c,
+                            "state": CITIES[c][0], "type": typ, "pay": pay, "company_name": "Bello Hassan", "company_verified": False, "page": "/u/bellohr",
+                            "status": "open", "views": 3, "created": NOW - timedelta(hours=7)})
     cid = ObjectId()
     out["companies"].append({"_id": cid, "seed": TAG, "name": "Acme Works Ltd", "owner": ids["acmeowner"], "stamp": None, "members": [
         {"user": ids["acmeowner"], "username": "acmeowner", "status": "active"},
@@ -169,7 +188,7 @@ def remove(db):
     lids = [l["_id"] for l in db.listings.find({"$or": [{"seed": TAG}, {"owner": {"$in": uids}}]}, {"_id": 1})]
     cids = [c["_id"] for c in db.companies.find({"$or": [{"seed": TAG}, {"owner": {"$in": uids}}]}, {"_id": 1})]
     conv = [c["_id"] for c in db.conversations.find({"members": {"$in": uids}}, {"_id": 1})]
-    jobs = [j["_id"] for j in db.jobs.find({"company": {"$in": cids}}, {"_id": 1})]
+    jobs = [j["_id"] for j in db.jobs.find({"$or": [{"company": {"$in": cids}}, {"owner": {"$in": uids}}]}, {"_id": 1})]
     n = {}
 
     def kill(coll, flt):
@@ -189,7 +208,7 @@ def remove(db):
     kill("follows", {"$or": [{"slug": {"$in": slugs}}, {"user": {"$in": uids}}]})
     kill("reports", {"$or": [{"by": {"$in": uids}}, {"kind": "b", "ref": {"$in": slugs}}]})
     kill("applications", {"$or": [{"applicant": {"$in": uids}}, {"job": {"$in": jobs}}]})
-    kill("jobs", {"company": {"$in": cids}})
+    kill("jobs", {"$or": [{"company": {"$in": cids}}, {"owner": {"$in": uids}}]})
     for coll in ("company_staff", "company_docs", "company_links", "company_posts", "company_channels", "channel_msgs", "meetings", "id_cards", "company_letters"):
         kill(coll, {"company": {"$in": cids}})
     kill("company_links", {"user": {"$in": uids}})
