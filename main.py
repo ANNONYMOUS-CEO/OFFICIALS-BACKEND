@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import jwt
+from dotenv import load_dotenv
 from bson import ObjectId
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +12,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator
 from pymongo.errors import DuplicateKeyError
 
+load_dotenv()  # local runs read backend/.env; hosts like Render set real variables, which win
 SECRET = os.environ["SECRET_KEY"]
 db = AsyncIOMotorClient(os.environ["MONGODB_URL"])[os.getenv("DB_NAME", "officials")]
 app = FastAPI(title="Officials API")
