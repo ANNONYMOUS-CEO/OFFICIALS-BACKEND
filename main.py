@@ -16,7 +16,7 @@ load_dotenv()  # local runs read backend/.env; hosts like Render set real variab
 SECRET = os.environ["SECRET_KEY"]
 db = AsyncIOMotorClient(os.environ["MONGODB_URL"])[os.getenv("DB_NAME", "officials")]
 app = FastAPI(title="Officials API")
-app.add_middleware(CORSMiddleware, allow_origins=[os.environ["FRONTEND_URL"]],
+app.add_middleware(CORSMiddleware, allow_origins=[u.strip().rstrip("/") for u in os.environ["FRONTEND_URL"].split(",") if u.strip()],
                    allow_methods=["*"], allow_headers=["*"])
 
 
@@ -2144,7 +2144,7 @@ async def forgot_password(data: Forgot):
         await db.resets.delete_many({"user": user["_id"]})
         await db.resets.insert_one({"user": user["_id"], "hash": hash_reset_token(raw),
                                     "expires": datetime.now(timezone.utc) + timedelta(hours=1)})
-        link = f"{os.environ['FRONTEND_URL'].rstrip('/')}/reset?token={raw}"
+        link = f"{os.environ['FRONTEND_URL'].split(',')[0].strip().rstrip('/')}/reset?token={raw}"
         await send_email(
             user["email"], "Reset your Officials password",
             f"Hello {user['username']},\n\nSomeone asked to reset the password for your Officials account. "
@@ -2196,7 +2196,7 @@ async def issue_verification(user_id, email: str, username: str):
     await db.verifications.delete_many({"user": user_id})
     await db.verifications.insert_one({"user": user_id, "hash": hash_reset_token(raw),
                                        "expires": datetime.now(timezone.utc) + timedelta(hours=24)})
-    link = f"{os.environ['FRONTEND_URL'].rstrip('/')}/confirm-email?token={raw}"
+    link = f"{os.environ['FRONTEND_URL'].split(',')[0].strip().rstrip('/')}/confirm-email?token={raw}"
     await send_email(email, "Confirm your email for Officials",
                      f"Welcome to Officials, {username}.\n\nPlease confirm your email by opening this link within 24 hours:\n\n{link}\n\n"
                      "If you did not create this account, ignore this email.\n\nOfficials")
