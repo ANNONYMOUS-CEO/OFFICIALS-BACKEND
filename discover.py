@@ -499,7 +499,7 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
             hay = " ".join([p.get("full_name", ""), p.get("headline", ""), p.get("bio", ""), p.get("skills", ""), u["username"]])
             add("cv", u["username"], f"u:{u['_id']}", p.get("full_name") or u["username"], p.get("headline", ""), p.get("bio", ""),
                 ", ".join(x for x in ((base or {}).get("city"), (base or {}).get("state")) if x),
-                M.feed_image(u.get("photo"), f"/img/u/{u['username']}"), u["_id"].generation_time, u.get("views"), u.get("likes"), dist, hay,
+                M.feed_image(u.get("photo"), f"/img/u/{u['username']}", 480), u["_id"].generation_time, u.get("views"), u.get("likes"), dist, hay,
                 skills=skills, verified=bool(u.get("verified")), has_pdf=bool(u.get("cv_has_pdf")), has_jpg=bool(u.get("cv_has_jpg")),
                 jobs=len((u.get("cv") or {}).get("experience", [])), like_kind="person")
     else:
@@ -522,7 +522,7 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
             place = ", ".join(x for x in (d.get("city"), d.get("state")) if x)
             hay = " ".join([d.get("name", ""), d.get("category", ""), d.get("description", ""), place, " ".join(i.get("title", "") for i in d.get("items", []))])
             add("business", d["slug"], f"b:{d['owner']}", d["name"], d.get("category", ""), d.get("description", ""), place,
-                M.feed_image(d.get("logo"), f"/img/b/{d['slug']}"), d["_id"].generation_time, d.get("views"), d.get("likes"),
+                M.feed_image(d.get("logo"), f"/img/b/{d['slug']}", 480), d["_id"].generation_time, d.get("views"), d.get("likes"),
                 _dist(lat, lng, d.get("location")), hay, rating=d.get("rating_avg"), rating_count=d.get("rating_count", 0),
                 verified=bool(d.get("verified")), modes=d.get("service_modes", []), like_kind="business")
         # listings

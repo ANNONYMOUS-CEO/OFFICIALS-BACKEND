@@ -2024,10 +2024,10 @@ async def my_saves(user=Depends(current_user)):
     return out
 
 
-def feed_image(stored, path):
+def feed_image(stored, path, size: int = 120):
     if not stored:
         return None
-    return thumb(stored) if stored.startswith("https://") else path
+    return thumb(stored, size) if stored.startswith("https://") else path
 
 
 def image_response(data_url):

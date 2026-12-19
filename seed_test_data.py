@@ -89,6 +89,43 @@ PEOPLE = [  # username, full name, account type, headline, skills, city, bio, cv
     ("salesfatima", "Fatima Bello", "individual", "Sales executive", "Sales, Customer service, Negotiation, MS Office", "Kano", "Sales and customer care, retail and wholesale.", True,
      [("Sales Executive", "Arewa Distributors", "2020-2025", "Grew accounts by 40 percent")]),
 ]
+
+# Real photo links (nothing is stored in the database, only the address). Portraits come from randomuser.me, a free
+# placeholder-portrait service for test data; shop and product pictures come from loremflickr.com, which serves
+# keyword-matched Flickr photos. Set SEED_PHOTOS=generated to use plain generated pictures instead (no internet needed).
+PORTRAITS = {
+    "adaobi": "women/44", "ibrahimdev": "men/32", "chiomaacc": "women/65", "tundefix": "men/45", "musamech": "men/52",
+    "graceclinic": "women/68", "bellohr": "men/75", "mamafoods": "women/79", "techhubng": "men/22", "cleanpro": "women/26",
+    "acmeowner": "men/61", "staffamina": "women/33", "staffpeter": "men/17", "officialsadmin": "men/86",
+    "chefnaomi": "women/12", "hrmonday": "men/41", "teachjoy": "women/57", "driverlawal": "men/68", "tailorbisi": "women/90",
+    "salesfatima": "women/21",
+}
+SHOP_PHOTOS = {"mama-funke-foods": "market,vegetables", "techhub-abuja": "electronics,shop", "cleanpro-services": "cleaning,office"}
+LISTING_KEYS = ["rice,grain", "beans", "laptop", "charger", "cleaning,office", "plumber,pipes", "mechanic,car", "counseling,therapy", "graphic,design", "coding,computer"]
+
+
+def real_photos():
+    return os.environ.get("SEED_PHOTOS", "").lower() != "generated"
+
+
+def portrait(username, name, i):
+    if real_photos() and username in PORTRAITS:
+        return f"https://randomuser.me/api/portraits/{PORTRAITS[username]}.jpg"
+    return avatar("".join(w[0] for w in name.split()[:2]), COLORS[i % len(COLORS)])
+
+
+def shop_photo(slug, name, j):
+    if real_photos() and slug in SHOP_PHOTOS:
+        return f"https://loremflickr.com/640/480/{SHOP_PHOTOS[slug]}?lock={30 + j}"
+    return avatar(name[:2].upper(), COLORS[(j + 2) % len(COLORS)])
+
+
+def listing_photos(k, title, col):
+    if real_photos():
+        key = LISTING_KEYS[k % len(LISTING_KEYS)]
+        return [f"https://loremflickr.com/800/600/{key}?lock={10 + k}", f"https://loremflickr.com/800/600/{key}?lock={50 + k}"]
+    return [picture(title, COLORS[col]), picture(title + " 2", COLORS[(col + 1) % len(COLORS)])]
+
 COLORS = [(15, 107, 86), (201, 154, 46), (60, 90, 160), (160, 60, 90), (90, 60, 160), (40, 130, 150)]
 
 
@@ -102,7 +139,7 @@ def build():
         uid = ids[u] = ObjectId()
         out["users"].append({
             "_id": uid, "seed": TAG, "email": f"{u}.test@example.com", "username": u, "password": hashed, "account_type": kind, "email_verified": True,
-            "photo": avatar("".join(w[0] for w in name.split()[:2]), COLORS[i % len(COLORS)]),
+            "photo": portrait(u, name, i),
             "profile": {"full_name": name, "headline": head, "bio": bio, "skills": skills, "location": f"{city}, {st}", "phone": f"0803000{1000 + i}",
                         "show_phone": True, "show_location": True, "listed": cv},
             "cv": {"experience": [{"role": r, "company": c, "period": p, "details": d} for r, c, p, d in jobs],
@@ -119,7 +156,7 @@ def build():
         out["businesses"].append({
             "_id": ObjectId(), "seed": TAG, "owner": ids[owner], "slug": slug, "name": name, "category": cat, "description": text, "city": city, "state": st,
             "address": f"{10 + j} Test Street, {city}", "phone": f"0805000{2000 + j}", "whatsapp": f"23480500{20000 + j}", "email": None, "website": None,
-            "instagram": slug.replace("-", ""), "facebook": "", "tiktok": "", "x": "", "logo": avatar(name[:2].upper(), COLORS[(j + 2) % len(COLORS)]),
+            "instagram": slug.replace("-", ""), "facebook": "", "tiktok": "", "x": "", "logo": shop_photo(slug, name, j),
             "items": [{"title": t, "price": "NGN " + str(5000 * (n + 1)), "description": "", "photo": None} for n, t in enumerate(items)],
             "offer": offer, "service_modes": modes, "location": {"type": "Point", "coordinates": [round(lng + 0.01 * j, 4), round(lat + 0.01 * j, 4)]},
             "views": 20 + j, "likes": j, "verified": j == 0})
@@ -139,7 +176,7 @@ def build():
         st, lat, lng = CITIES[city]
         out["listings"].append({
             "_id": ObjectId(), "seed": TAG, "owner": ids[owner], "by": owner, "business": slug, "status": "active", "type": typ, "title": title, "price": price,
-            "description": text, "category": cat, "photos": [picture(title, COLORS[col]), picture(title + " 2", COLORS[(col + 1) % len(COLORS)])], "modes": modes,
+            "description": text, "category": cat, "photos": listing_photos(k, title, col), "modes": modes,
             "city": city, "state": st, "location": {"type": "Point", "coordinates": [round(lng + 0.02 * k, 4), round(lat - 0.01 * k, 4)]},
             "likes": k % 3, "views": 10 + k, "comments": 0, "created": NOW - timedelta(hours=k * 5)})
     for t, d, c, typ, pay in [("Driver needed", "Drive our delivery van around Abuja on weekdays. Clean licence required.", "Abuja", "full-time", "NGN 120,000 monthly"),
@@ -180,6 +217,17 @@ def add(db, quiet=False):
         if rows:
             db[coll].insert_many(rows)
     return docs
+
+
+def refresh_photos(db):
+    """Test data that is already there keeps its likes and views; only the pictures are brought up to date."""
+    docs = build()
+    for u in docs["users"]:
+        db.users.update_one({"username": u["username"], "seed": TAG}, {"$set": {"photo": u["photo"]}})
+    for b in docs["businesses"]:
+        db.businesses.update_one({"slug": b["slug"], "seed": TAG}, {"$set": {"logo": b["logo"]}})
+    for l in docs["listings"]:
+        db.listings.update_one({"title": l["title"], "seed": TAG}, {"$set": {"photos": l["photos"]}})
 
 
 def remove(db):
@@ -236,7 +284,9 @@ def run_from_env():
             n = remove(db)
             return "test data removed: " + (", ".join(f"{v} {k}" for k, v in sorted(n.items())) or "nothing was there")
         docs = add(db, quiet=True)
-        return "test data already present" if docs is None else "test data added: " + ", ".join(f"{len(v)} {k}" for k, v in docs.items() if v)
+        if docs is None:
+            refresh_photos(db)
+        return "test data already present (pictures refreshed)" if docs is None else "test data added: " + ", ".join(f"{len(v)} {k}" for k, v in docs.items() if v)
     except BaseException as e:  # noqa: BLE001 - includes SystemExit from connect()
         return f"test data step skipped: {e}"
 

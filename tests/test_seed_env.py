@@ -13,7 +13,12 @@ os.environ["SEED_TEST_DATA"] = ""
 ck("off when variable empty", S.run_from_env() == "off" and db.users.count_documents({}) == 0)
 os.environ["SEED_TEST_DATA"] = "1"
 r = S.run_from_env(); ck("adds once", r.startswith("test data added") and db.users.count_documents({"seed": S.TAG}) == 20)
-ck("second start does not duplicate or fail", S.run_from_env() == "test data already present" and db.users.count_documents({}) == 20)
+ck("second start does not duplicate or fail", S.run_from_env().startswith("test data already present") and db.users.count_documents({}) == 20)
+ph = db.users.find_one({"username": "chefnaomi"})["photo"]
+ck("people have real photo links, not generated pictures", ph.startswith("https://randomuser.me/") and all(str(x["photo"]).startswith("https://") for x in db.users.find({"seed": S.TAG}))
+   and all(p.startswith("https://") for l in db.listings.find({"seed": S.TAG}) for p in l["photos"]))
+db.users.update_one({"username": "chefnaomi"}, {"$set": {"photo": "old", "likes": 9}}); S.run_from_env()
+ck("restart refreshes pictures but keeps likes", db.users.find_one({"username": "chefnaomi"})["photo"] == ph and db.users.find_one({"username": "chefnaomi"})["likes"] == 9)
 db.users.insert_one({"_id": "real", "email": "real@x.co", "username": "real"})
 os.environ["SEED_TEST_DATA"] = "remove"
 r = S.run_from_env(); ck("remove deletes only test data", r.startswith("test data removed") and db.users.count_documents({}) == 1 and db.users.find_one({"_id": "real"}))
