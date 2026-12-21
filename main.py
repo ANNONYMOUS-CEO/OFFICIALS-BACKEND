@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -7,15 +8,17 @@ from dotenv import load_dotenv
 from bson import ObjectId
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator
+from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator, model_validator
 from pymongo.errors import DuplicateKeyError
 
 load_dotenv()  # local runs read backend/.env; hosts like Render set real variables, which win
 SECRET = os.environ["SECRET_KEY"]
 db = AsyncIOMotorClient(os.environ["MONGODB_URL"])[os.getenv("DB_NAME", "officials")]
 app = FastAPI(title="Officials API")
+app.add_middleware(GZipMiddleware, minimum_size=800)  # smaller replies, faster on phones
 app.add_middleware(CORSMiddleware, allow_origins=[u.strip().rstrip("/") for u in os.environ["FRONTEND_URL"].split(",") if u.strip()],
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -99,17 +102,38 @@ async def indexes():
     await db.brands.create_index("space")
 
 
+def norm_phone(raw: str) -> str:
+    """Nigerian numbers become 234XXXXXXXXXX, so 0803 123 4567 and +234 803 123 4567 are the same person."""
+    d = re.sub(r"\D", "", raw or "")
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("0") and len(d) == 11:
+        d = "234" + d[1:]
+    return d
+
+
 class Register(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
+    phone: str | None = Field(None, max_length=20)
     username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
     password: str = Field(min_length=8, max_length=72)
     account_type: str = Field("individual", pattern="^(individual|business|company)$")
     full_name: str = Field("", max_length=100)
+    remember: bool = False
+
+    @model_validator(mode="after")
+    def one_contact(self):
+        if bool(self.email) == bool(self.phone):
+            raise ValueError("Use either your email or your phone number, not both")
+        if self.phone and not 10 <= len(norm_phone(self.phone)) <= 15:
+            raise ValueError("That phone number does not look right")
+        return self
 
 
 class Login(BaseModel):
-    email: EmailStr
+    email: str = Field(max_length=120)  # email, phone number or username
     password: str = Field(max_length=72)
+    remember: bool = False
 
 
 class Profile(BaseModel):
@@ -166,9 +190,10 @@ def limit(name: str, count: int, seconds: int):
     return Depends(check)
 
 
-def token(user_id) -> dict:
+def token(user_id, remember: bool = False) -> dict:
+    """One day by default; 30 days when the person asked to stay signed in on their own device."""
     now = datetime.now(timezone.utc)
-    claims = {"sub": str(user_id), "iat": int(now.timestamp()), "exp": now + timedelta(days=1)}
+    claims = {"sub": str(user_id), "iat": int(now.timestamp()), "exp": now + timedelta(days=30 if remember else 1)}
     return {"token": jwt.encode(claims, SECRET, "HS256")}
 
 
@@ -230,26 +255,41 @@ async def email_domain_ok(email: str) -> bool:
 
 @app.post("/register", dependencies=[limit("register", 20, 3600)])
 async def register(data: Register):
-    if not await email_domain_ok(data.email):
+    phone = norm_phone(data.phone) if data.phone else None
+    if data.email and not await email_domain_ok(data.email):
         raise HTTPException(422, "That email address looks wrong: its domain cannot receive mail. Please check the spelling.")
     hashed = bcrypt.hashpw(data.password.encode()[:72], bcrypt.gensalt())
+    doc = {"password": hashed, "username": data.username, "account_type": data.account_type, "email_verified": False,
+           "profile": {"full_name": data.full_name.strip()} if data.full_name.strip() else {}}
+    if phone:  # phone-only accounts get a private placeholder address so every other feature keeps working
+        doc.update({"email": f"p{phone}@phone.officials.invalid", "phone": phone, "phone_only": True})
+        doc["profile"]["phone"] = phone
+    else:
+        doc["email"] = data.email.lower()
     try:
-        result = await db.users.insert_one({
-            "email": data.email.lower(), "username": data.username,
-            "password": hashed, "account_type": data.account_type, "email_verified": False,
-            "profile": {"full_name": data.full_name.strip()} if data.full_name.strip() else {}})
+        result = await db.users.insert_one(doc)
     except DuplicateKeyError:
-        raise HTTPException(409, "That email or username is already taken")
-    await issue_verification(result.inserted_id, data.email.lower(), data.username)
-    return token(result.inserted_id)
+        raise HTTPException(409, "That phone number, email or username is already taken" if phone else "That email or username is already taken")
+    if not phone:
+        await issue_verification(result.inserted_id, doc["email"], data.username)
+    return token(result.inserted_id, data.remember)
+
+
+async def find_login(ident: str):
+    ident = ident.strip()
+    if "@" in ident:
+        return await db.users.find_one({"email": ident.lower()})
+    if re.fullmatch(r"[+0-9 \-]{8,20}", ident):
+        return await db.users.find_one({"phone": norm_phone(ident)})
+    return await db.users.find_one({"username": ident.lower()})
 
 
 @app.post("/login", dependencies=[limit("login", 20, 300)])
 async def login(data: Login):
-    user = await db.users.find_one({"email": data.email.lower()})
+    user = await find_login(data.email)
     if not user or not bcrypt.checkpw(data.password.encode()[:72], user["password"]):
-        raise HTTPException(401, "Wrong email or password")
-    return token(user["_id"])
+        raise HTTPException(401, "Wrong email, phone number or password")
+    return token(user["_id"], data.remember)
 
 
 @app.get("/me")
@@ -2118,6 +2158,9 @@ def hash_reset_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+_mail = {"broken": False}
+
+
 async def send_email(to: str, subject: str, text: str):
     """Sends through Resend's web API (Render's free plan blocks normal email ports).
     If it is not set up, or fails, we only log. The person is never told whether an account exists."""
@@ -2130,9 +2173,11 @@ async def send_email(to: str, subject: str, text: str):
             r = await client.post("https://api.resend.com/emails",
                                   headers={"Authorization": f"Bearer {key}"},
                                   json={"from": sender, "to": [to], "subject": subject, "text": text})
+        _mail["broken"] = r.status_code >= 300  # refused, e.g. the sending domain is not verified yet
         if r.status_code >= 300:
             logging.getLogger("officials").warning("Email provider refused the message: %s", r.status_code)
     except Exception:
+        _mail["broken"] = True
         logging.getLogger("officials").warning("Email could not be sent", exc_info=True)
 
 
@@ -2178,12 +2223,14 @@ async def change_password(data: ChangePassword, user=Depends(current_user)):
 
 # ---------- Email verification ----------
 def mail_enabled() -> bool:
-    return bool(os.getenv("RESEND_API_KEY") and os.getenv("MAIL_FROM"))
+    """Mail counts as working only while it is set up and the provider has not just refused our messages.
+    If it is broken, nobody is made to confirm an email they can never receive."""
+    return bool(os.getenv("RESEND_API_KEY") and os.getenv("MAIL_FROM")) and not _mail["broken"]
 
 
 def require_verified(user):
     """Only enforced when we can actually send the email, so nobody is locked out before mail is set up."""
-    if mail_enabled() and not user.get("email_verified"):
+    if mail_enabled() and not user.get("email_verified") and not user.get("phone_only"):
         raise HTTPException(403, "Please confirm your email first. We sent you a link. You can ask for a new one on your account page.")
 
 
