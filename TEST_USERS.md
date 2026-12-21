@@ -2,6 +2,8 @@
 
 Every user below has the same password: `Test@12345`
 
+You can sign in with the email below, or just with the username (the part before `.test@example.com`).
+
 They exist only after you run `python seed_test_data.py` (see the top of that file). Run `python seed_test_data.py --remove` to delete them and everything testers did to them. Nothing else in the database is touched.
 
 | Name | Sign in with (email) | What to test with it |
