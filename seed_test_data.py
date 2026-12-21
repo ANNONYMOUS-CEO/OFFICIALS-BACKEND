@@ -131,7 +131,7 @@ COLORS = [(15, 107, 86), (201, 154, 46), (60, 90, 160), (160, 60, 90), (90, 60, 
 
 def build():
     """Returns {collection: [documents]} without touching any database."""
-    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments", "jobs")}
+    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments", "jobs", "user_docs")}
     hashed = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt())
     ids = {}
     for i, (u, name, kind, head, skills, city, bio, cv, jobs) in enumerate(PEOPLE):
@@ -146,6 +146,15 @@ def build():
                    "education": [{"school": "University of " + city, "qualification": "B.Sc.", "period": "2012-2016"}] if jobs else []},
             "cv_public": cv, "base": {"state": st, "city": city, "street": "", "lat": round(lat, 3), "lng": round(lng, 3)},
             "views": 5 + i * 3, "likes": i % 4})
+        if cv:  # the CV as a picture, and a certificate for some, so the feed card and slides have something to show
+            import cvimage
+            exp = [{"role": r, "company": c, "period": p, "details": d} for r, c, p, d in jobs]
+            edu = [{"school": "University of " + city, "qualification": "B.Sc.", "period": "2012-2016"}] if jobs else []
+            out["user_docs"].append({"_id": ObjectId(), "seed": TAG, "owner": uid, "kind": "cv", "title": "My CV", "created": datetime.now(timezone.utc),
+                                     "image": cvimage.render_cv(name, head, bio, skills, exp, edu, city, f"0803000{1000 + i}")})
+            if i % 2 == 0:
+                out["user_docs"].append({"_id": ObjectId(), "seed": TAG, "owner": uid, "kind": "certificate", "title": "Certificate", "created": datetime.now(timezone.utc),
+                                         "image": cvimage.render_certificate(name)})
     biz = [  # slug, owner, name, category, offer, modes, city, text, items
         ("mama-funke-foods", "mamafoods", "Mama Funke Foods", "Foodstuff", "products", [], "Lagos", "Rice, beans, garri and more, delivered across Lagos.", ["Rice 50kg", "Beans 25kg", "Garri 10kg"]),
         ("techhub-abuja", "techhubng", "TechHub Abuja", "Electronics", "products", [], "Abuja", "Phones, laptops and accessories with warranty.", ["Laptop", "Phone", "Charger"]),
@@ -228,6 +237,13 @@ def refresh_photos(db):
         db.businesses.update_one({"slug": b["slug"], "seed": TAG}, {"$set": {"logo": b["logo"]}})
     for l in docs["listings"]:
         db.listings.update_one({"title": l["title"], "seed": TAG}, {"$set": {"photos": l["photos"]}})
+    uid = {u["username"]: db.users.find_one({"username": u["username"], "seed": TAG}, {"_id": 1}) for u in docs["users"]}
+    old = {u["_id"]: u["username"] for u in docs["users"]}
+    for d in docs.get("user_docs", []):
+        name = old.get(d["owner"])
+        row = uid.get(name)
+        if row and not db.user_docs.count_documents({"owner": row["_id"], "kind": d["kind"], "seed": TAG}):
+            db.user_docs.insert_one({**d, "owner": row["_id"]})
 
 
 def remove(db):
@@ -249,6 +265,7 @@ def remove(db):
     kill("conversations", {"_id": {"$in": conv}})
     kill("cv_events", {"$or": [{"owner": {"$in": uids}}, {"viewer": {"$in": uids}}]})
     kill("cv_files", {"_id": {"$in": uids}})
+    kill("user_docs", {"owner": {"$in": uids}})
     kill("notifications", {"user": {"$in": uids}})
     kill("devices", {"user": {"$in": uids}})
     kill("reviews", {"$or": [{"slug": {"$in": slugs}}, {"user": {"$in": uids}}]})

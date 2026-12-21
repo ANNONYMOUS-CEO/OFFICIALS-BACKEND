@@ -17,11 +17,13 @@ ck("second start does not duplicate or fail", S.run_from_env().startswith("test 
 ph = db.users.find_one({"username": "chefnaomi"})["photo"]
 ck("people have real photo links, not generated pictures", ph.startswith("https://randomuser.me/") and all(str(x["photo"]).startswith("https://") for x in db.users.find({"seed": S.TAG}))
    and all(p.startswith("https://") for l in db.listings.find({"seed": S.TAG}) for p in l["photos"]))
+ck("CV users have a CV picture, some a certificate", db.user_docs.count_documents({"kind": "cv"}) >= 5 and db.user_docs.count_documents({"kind": "certificate"}) >= 2)
+db.user_docs.delete_many({}); S.run_from_env(); ck("restart brings missing pictures back without duplicates", db.user_docs.count_documents({"kind": "cv"}) >= 5)
 db.users.update_one({"username": "chefnaomi"}, {"$set": {"photo": "old", "likes": 9}}); S.run_from_env()
 ck("restart refreshes pictures but keeps likes", db.users.find_one({"username": "chefnaomi"})["photo"] == ph and db.users.find_one({"username": "chefnaomi"})["likes"] == 9)
 db.users.insert_one({"_id": "real", "email": "real@x.co", "username": "real"})
 os.environ["SEED_TEST_DATA"] = "remove"
-r = S.run_from_env(); ck("remove deletes only test data", r.startswith("test data removed") and db.users.count_documents({}) == 1 and db.users.find_one({"_id": "real"}))
+r = S.run_from_env(); ck("remove deletes only test data", r.startswith("test data removed") and db.users.count_documents({}) == 1 and db.user_docs.count_documents({}) == 0 and db.users.find_one({"_id": "real"}))
 def boom(): raise RuntimeError("db down")
 S.connect = boom; os.environ["SEED_TEST_DATA"] = "1"
 ck("a failure is reported, never raised", S.run_from_env().startswith("test data step skipped"))

@@ -492,15 +492,20 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
             ands.append(_any([city.strip().lower()], ["base.city", "base.state", "profile.location"]))
         if verified:
             ands.append({"verified": True})
-        async for u in M.db.users.find({"$and": ands}).sort("_id", -1).limit(300):
+        people = [u async for u in M.db.users.find({"$and": ands}).sort("_id", -1).limit(300)]
+        from docs import cover_path, docs_for
+        mine = await docs_for([u["_id"] for u in people])
+        for u in people:
             p, base = u.get("profile", {}), u.get("base")
             dist = _dist(lat, lng, [base["lat"], base["lng"]] if base else None)
             skills = [s.strip() for s in p.get("skills", "").split(",") if s.strip()][:5]
             hay = " ".join([p.get("full_name", ""), p.get("headline", ""), p.get("bio", ""), p.get("skills", ""), u["username"]])
             add("cv", u["username"], f"u:{u['_id']}", p.get("full_name") or u["username"], p.get("headline", ""), p.get("bio", ""),
                 ", ".join(x for x in ((base or {}).get("city"), (base or {}).get("state")) if x),
-                M.feed_image(u.get("photo"), f"/img/u/{u['username']}", 480), u["_id"].generation_time, u.get("views"), u.get("likes"), dist, hay,
+                cover_path(u, mine.get(u["_id"])) or M.feed_image(u.get("photo"), f"/img/u/{u['username']}", 480), u["_id"].generation_time, u.get("views"), u.get("likes"), dist, hay,
                 skills=skills, verified=bool(u.get("verified")), has_pdf=bool(u.get("cv_has_pdf")), has_jpg=bool(u.get("cv_has_jpg")),
+                avatar=M.feed_image(u.get("photo"), f"/img/u/{u['username']}", 160), has_cover=bool(cover_path(u, mine.get(u["_id"]))),
+                docs_n=len(mine.get(u["_id"]) or []) or (1 if u.get("cv_has_jpg") else 0),
                 jobs=len((u.get("cv") or {}).get("experience", [])), like_kind="person")
     else:
         want_service = mode == "service"

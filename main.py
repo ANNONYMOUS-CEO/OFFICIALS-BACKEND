@@ -200,6 +200,8 @@ def token(user_id, remember: bool = False) -> dict:
 async def current_user(request: Request, cred=Depends(HTTPBearer())):
     try:
         claims = jwt.decode(cred.credentials, SECRET, algorithms=["HS256"])
+        if claims.get("pv"):  # picture-preview links are not logins
+            raise ValueError("preview token")
         user = await db.users.find_one({"_id": ObjectId(claims["sub"])})
         # Signing in again is required after the password changed.
         if user and claims.get("iat", 0) < user.get("pw_changed", 0):
@@ -2272,6 +2274,11 @@ async def resend_verification(user=Depends(current_user)):
     if not user.get("email_verified"):
         await issue_verification(user["_id"], user["email"], user["username"])
     return {"ok": True}
+
+
+# ---------- Documents as pictures (code in docs.py) ----------
+from docs import router as docs_router  # noqa: E402
+app.include_router(docs_router)
 
 
 # ---------- Enquiries from visitors without an account (code in enquiries.py) ----------
