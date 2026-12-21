@@ -1544,14 +1544,23 @@ async def message_business(slug: str, data: MessageIn, user=Depends(current_user
 
 
 @app.get("/conversations")
-async def list_conversations(user=Depends(current_user)):
-    convs = [c async for c in db.conversations.find(
-        {"members": user["_id"], "last_message": {"$ne": ""}}).sort("last_at", -1).limit(100)]
+async def list_conversations(q: str = Query("", max_length=60), user=Depends(current_user)):
+    """My chats, newest first. With q, only chats whose name or any message contains the words (like CARSTRIMS)."""
+    flt = {"members": user["_id"], "last_message": {"$ne": ""}}
+    convs = [c async for c in db.conversations.find(flt).sort("last_at", -1).limit(100)]
     others = [next(m for m in c["members"] if m != user["_id"]) for c in convs]
     names = {u["_id"]: display_name(u) async for u in db.users.find({"_id": {"$in": others}})}
-    return [{"id": str(c["_id"]), "title": conv_title(c, user, names.get(o, "Deleted user")),
-             "last_message": c["last_message"], "last_at": c["last_at"].isoformat(),
-             "unread": c.get("unread", {}).get(str(user["_id"]), 0)} for c, o in zip(convs, others)]
+    rows = [(c, o, conv_title(c, user, names.get(o, "Deleted user"))) for c, o in zip(convs, others)]
+    q = q.strip().lower()
+    if q:
+        hit = set()
+        if convs:
+            async for m in db.messages.find({"conv": {"$in": [c["_id"] for c in convs]},
+                                             "text": {"$regex": re.escape(q), "$options": "i"}}, {"conv": 1}).limit(500):
+                hit.add(m["conv"])
+        rows = [(c, o, t) for c, o, t in rows if q in t.lower() or q in c["last_message"].lower() or c["_id"] in hit]
+    return [{"id": str(c["_id"]), "title": t, "last_message": c["last_message"], "last_at": c["last_at"].isoformat(),
+             "unread": c.get("unread", {}).get(str(user["_id"]), 0)} for c, o, t in rows]
 
 
 @app.get("/conversations/{cid}")
@@ -2263,6 +2272,11 @@ async def resend_verification(user=Depends(current_user)):
     if not user.get("email_verified"):
         await issue_verification(user["_id"], user["email"], user["username"])
     return {"ok": True}
+
+
+# ---------- Enquiries from visitors without an account (code in enquiries.py) ----------
+from enquiries import router as enquiries_router  # noqa: E402
+app.include_router(enquiries_router)
 
 
 # ---------- Spaces: one login, many accounts (code in spaces.py) ----------
