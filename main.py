@@ -2276,6 +2276,11 @@ async def resend_verification(user=Depends(current_user)):
     return {"ok": True}
 
 
+# ---------- Shop and company pictures for the feed (code in showcase.py) ----------
+from showcase import router as showcase_router  # noqa: E402
+app.include_router(showcase_router)
+
+
 # ---------- Documents as pictures (code in docs.py) ----------
 from docs import router as docs_router  # noqa: E402
 app.include_router(docs_router)

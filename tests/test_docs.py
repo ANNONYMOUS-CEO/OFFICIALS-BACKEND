@@ -51,3 +51,19 @@ ok("older single JPG CV still shows as a slide and cover", c.get("/people/bola/d
 c.put("/me", json={"full_name": "Cee", "headline": "Cook"}, headers=reg("c@x.com", "cee", "Cee")); run(main.db.users.update_one({"username": "cee"}, {"$set": {"cv_public": True, "email_verified": True}}))
 it = [x for x in c.get("/discover?mode=cv").json()["items"] if x["id"] == "cee"][0]
 ok("someone with no document has has_cover false", it["has_cover"] is False and it["docs_n"] == 0)
+# ---- shops, services and companies on the feed ----
+run(main.db.businesses.insert_one({"slug": "bola-print", "owner": run(main.db.users.find_one({"username": "bola"}))["_id"], "name": "Bola Print", "category": "Printing", "description": "Cards", "city": "Abuja", "state": "FCT",
+    "logo": jpeg(100, 100), "offer": "products", "items": [{"title": "Flyers", "price": "N5000", "photo": jpeg(500, 400)}, {"title": "Cards", "price": "", "photo": None}], "views": 0, "likes": 0}))
+b = [x for x in c.get("/discover?mode=business").json()["items"] if x["id"] == "bola-print"][0]
+ok("shop card: cover is the first item picture, logo is a separate round avatar", "/img/bi/bola-print/0" in b["image"] and "/img/b/bola-print" in b["avatar"] and b["has_cover"] and b["docs_n"] == 2)
+ok("shop item picture is served, resized", c.get("/img/bi/bola-print/0?w=200").status_code == 200 and c.get("/img/bi/bola-print/5").status_code == 404)
+g = c.get("/b/bola-print/gallery").json()["items"]
+ok("shop gallery lists item pictures then the logo", len(g) == 2 and g[0]["title"] == "Flyers" and g[-1]["url"] == "/img/b/bola-print")
+run(main.db.companies.insert_one({"name": "Acme Ltd", "owner": 1, "members": [], "verified": True, "profile": {"slug": "acme", "public": True, "tagline": "We build", "industry": "Engineering", "city": "Abuja", "state": "FCT", "logo": jpeg(120, 120), "cover": jpeg(600, 300)}}))
+run(main.db.companies.insert_one({"name": "Hidden Ltd", "owner": 1, "members": [], "profile": {"slug": "hid", "public": False, "logo": jpeg(50, 50)}}))
+cs = c.get("/discover?mode=company").json()["items"]
+ok("companies feed lists only public companies", [x["id"] for x in cs] == ["acme"] and cs[0]["kind"] == "company")
+ok("company card has cover, logo avatar and verified", "/img/c/acme/cover" in cs[0]["image"] and "/img/c/acme/logo" in cs[0]["avatar"] and cs[0]["verified"] and cs[0]["docs_n"] == 2 and cs[0]["subtitle"] == "Engineering")
+ok("company pictures are served; private company has none", c.get("/img/c/acme/cover?w=200").status_code == 200 and c.get("/img/c/hid/logo").status_code == 404)
+ok("company gallery", [i["title"] for i in c.get("/c/acme/gallery").json()["items"]] == ["Cover", "Acme Ltd logo"] and c.get("/c/hid/gallery").status_code == 404)
+ok("company search by industry word", len(c.get("/discover?mode=company&q=engineering").json()["items"]) == 1 and c.get("/discover?mode=company&q=zebra").json()["items"] == [])

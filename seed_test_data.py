@@ -120,6 +120,15 @@ def shop_photo(slug, name, j):
     return avatar(name[:2].upper(), COLORS[(j + 2) % len(COLORS)])
 
 
+def item_photo(slug, title, n, j):
+    """The first three things a shop sells get a picture, so the shop card and its slides have something to show."""
+    if n > 2:
+        return None
+    if real_photos() and slug in SHOP_PHOTOS:
+        return f"https://loremflickr.com/640/480/{SHOP_PHOTOS[slug]}?lock={70 + j * 5 + n}"
+    return picture(title, COLORS[(j + n) % len(COLORS)])
+
+
 def listing_photos(k, title, col):
     if real_photos():
         key = LISTING_KEYS[k % len(LISTING_KEYS)]
@@ -166,7 +175,7 @@ def build():
             "_id": ObjectId(), "seed": TAG, "owner": ids[owner], "slug": slug, "name": name, "category": cat, "description": text, "city": city, "state": st,
             "address": f"{10 + j} Test Street, {city}", "phone": f"0805000{2000 + j}", "whatsapp": f"23480500{20000 + j}", "email": None, "website": None,
             "instagram": slug.replace("-", ""), "facebook": "", "tiktok": "", "x": "", "logo": shop_photo(slug, name, j),
-            "items": [{"title": t, "price": "NGN " + str(5000 * (n + 1)), "description": "", "photo": None} for n, t in enumerate(items)],
+            "items": [{"title": t, "price": "NGN " + str(5000 * (n + 1)), "description": "", "photo": item_photo(slug, t, n, j)} for n, t in enumerate(items)],
             "offer": offer, "service_modes": modes, "location": {"type": "Point", "coordinates": [round(lng + 0.01 * j, 4), round(lat + 0.01 * j, 4)]},
             "views": 20 + j, "likes": j, "verified": j == 0})
     L = [  # owner, business slug, type, title, price, category, modes, city, text, color
@@ -195,7 +204,17 @@ def build():
                             "state": CITIES[c][0], "type": typ, "pay": pay, "company_name": "Bello Hassan", "company_verified": False, "page": "/u/bellohr",
                             "status": "open", "views": 3, "created": NOW - timedelta(hours=7)})
     cid = ObjectId()
-    out["companies"].append({"_id": cid, "seed": TAG, "name": "Acme Works Ltd", "owner": ids["acmeowner"], "stamp": None, "members": [
+    def co_profile(slug, tagline, industry, city, size, founded):
+        st = CITIES[city][0]
+        return {"slug": slug, "public": True, "tagline": tagline, "about": tagline + ". A test company on Officials.", "industry": industry, "city": city, "state": st,
+                "size": size, "founded": founded, "logo": avatar(slug[:2].upper(), COLORS[len(slug) % len(COLORS)]), "cover": picture(slug.replace("-", " ").title(), COLORS[(len(slug) + 2) % len(COLORS)])}
+    for slug, name, owner, tag, ind, city, size, yr in (
+            ("brightpath-logistics", "BrightPath Logistics Ltd", "techhubng", "Reliable delivery across northern Nigeria", "Logistics", "Kano", "11-50", "2016"),
+            ("greenfield-agro", "Greenfield Agro Ltd", "mamafoods", "Farm produce from field to market", "Agriculture", "Kaduna", "51-200", "2012")):
+        out["companies"].append({"_id": ObjectId(), "seed": TAG, "name": name, "owner": ids[owner], "stamp": None,
+                                 "members": [{"user": ids[owner], "username": owner, "status": "active"}], "profile": co_profile(slug, tag, ind, city, size, yr)})
+    out["companies"].append({"_id": cid, "seed": TAG, "name": "Acme Works Ltd", "owner": ids["acmeowner"], "stamp": None,
+                             "profile": co_profile("acme-works", "Engineering and facilities services for businesses", "Engineering", "Abuja", "11-50", "2018"), "members": [
         {"user": ids["acmeowner"], "username": "acmeowner", "status": "active"},
         {"user": ids["staffamina"], "username": "staffamina", "status": "active"},
         {"user": ids["staffpeter"], "username": "staffpeter", "status": "active"}]})
@@ -237,6 +256,16 @@ def refresh_photos(db):
         db.businesses.update_one({"slug": b["slug"], "seed": TAG}, {"$set": {"logo": b["logo"]}})
     for l in docs["listings"]:
         db.listings.update_one({"title": l["title"], "seed": TAG}, {"$set": {"photos": l["photos"]}})
+    for b in docs["businesses"]:
+        db.businesses.update_one({"slug": b["slug"], "seed": TAG}, {"$set": {"items": b["items"]}})
+    for c in docs["companies"]:
+        if not db.companies.count_documents({"name": c["name"], "seed": TAG}):
+            real = {u["username"]: u["_id"] for u in db.users.find({"seed": TAG}, {"username": 1})}
+            mem = [{**m, "user": real[m["username"]]} for m in c["members"] if m.get("username") in real]
+            if mem:
+                db.companies.insert_one({**c, "members": mem, "owner": mem[0]["user"]})
+        else:
+            db.companies.update_one({"name": c["name"], "seed": TAG}, {"$set": {"profile": c["profile"]}})
     uid = {u["username"]: db.users.find_one({"username": u["username"], "seed": TAG}, {"_id": 1}) for u in docs["users"]}
     old = {u["_id"]: u["username"] for u in docs["users"]}
     for d in docs.get("user_docs", []):

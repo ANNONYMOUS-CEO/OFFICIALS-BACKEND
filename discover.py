@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 import main as M
+from showcase import biz_cover, company_images
 
 router = APIRouter()
 PDF = "data:application/pdf;base64,"
@@ -462,7 +463,7 @@ def _dist(lat, lng, loc):
 
 
 @router.get("/discover")
-async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q: str = Query("", max_length=60),
+async def discover(mode: str = Query("cv", pattern="^(cv|business|service|company)$"), q: str = Query("", max_length=60),
                    category: str = Query("", max_length=40), city: str = Query("", max_length=60), skill: str = Query("", max_length=40),
                    service_mode: str = Query("", pattern="^(|walk_in|comes_to_you|online)$"), verified: bool = False,
                    sort: str = Query("smart", pattern="^(smart|near|new|top)$"), seed: str = Query("", max_length=40),
@@ -507,6 +508,27 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
                 avatar=M.feed_image(u.get("photo"), f"/img/u/{u['username']}", 160), has_cover=bool(cover_path(u, mine.get(u["_id"]))),
                 docs_n=len(mine.get(u["_id"]) or []) or (1 if u.get("cv_has_jpg") else 0),
                 jobs=len((u.get("cv") or {}).get("experience", [])), like_kind="person")
+    elif mode == "company":
+        cands = [{"profile.public": True}]
+        if words:
+            cands.append(_any(words, ["name", "profile.industry", "profile.tagline", "profile.city", "profile.state", "profile.about"]))
+        if city.strip():
+            cands.append(_any([city.strip().lower()], ["profile.city", "profile.state"]))
+        if category.strip():
+            cands.append({"profile.industry": {"$regex": re.escape(category.strip()), "$options": "i"}})
+        if verified:
+            cands.append({"verified": True})
+        async for c in M.db.companies.find({"$and": cands}).sort("_id", -1).limit(200):
+            p = c.get("profile") or {}
+            if not p.get("slug"):
+                continue
+            cats[p.get("industry", "")] = cats.get(p.get("industry", ""), 0) + 1
+            place = ", ".join(x for x in (p.get("city"), p.get("state")) if x)
+            cover, logo = company_images(c)
+            add("company", p["slug"], f"c:{c['_id']}", c["name"], p.get("industry", ""), p.get("tagline") or p.get("about", ""), place,
+                cover, c["_id"].generation_time, c.get("views"), c.get("likes"), None, " ".join([c["name"], p.get("industry", ""), p.get("tagline", ""), place]),
+                verified=bool(c.get("verified")), like_kind="company", avatar=logo, has_cover=bool(cover),
+                docs_n=(1 if p.get("cover") else 0) + (1 if p.get("logo") else 0), size=p.get("size", ""), founded=p.get("founded", ""))
     else:
         want_service = mode == "service"
         # business pages
@@ -526,10 +548,13 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
             cats[d.get("category", "")] = cats.get(d.get("category", ""), 0) + 1
             place = ", ".join(x for x in (d.get("city"), d.get("state")) if x)
             hay = " ".join([d.get("name", ""), d.get("category", ""), d.get("description", ""), place, " ".join(i.get("title", "") for i in d.get("items", []))])
+            cover, has_cover = biz_cover(d)
             add("business", d["slug"], f"b:{d['owner']}", d["name"], d.get("category", ""), d.get("description", ""), place,
-                M.feed_image(d.get("logo"), f"/img/b/{d['slug']}", 480), d["_id"].generation_time, d.get("views"), d.get("likes"),
+                cover, d["_id"].generation_time, d.get("views"), d.get("likes"),
                 _dist(lat, lng, d.get("location")), hay, rating=d.get("rating_avg"), rating_count=d.get("rating_count", 0),
-                verified=bool(d.get("verified")), modes=d.get("service_modes", []), like_kind="business")
+                verified=bool(d.get("verified")), modes=d.get("service_modes", []), like_kind="business",
+                avatar=M.feed_image(d.get("logo"), f"/img/b/{d['slug']}", 160) if d.get("logo") else None, has_cover=has_cover,
+                docs_n=sum(1 for i in d.get("items", []) if i.get("photo")) + (1 if d.get("logo") else 0))
         # listings
         lands = [{"status": "active", "hidden": {"$ne": True}, "type": "service" if want_service else "product"}]
         if words:
@@ -548,7 +573,7 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service)$"), q
             add("listing", str(d["_id"]), f"{'b:' + d['business'] if d.get('business') else 'u:' + str(d['owner'])}", d["title"], d.get("category", ""),
                 d.get("description", ""), place, (f"/img/l/{d['_id']}/0" if d.get("photos") else None), d["created"], d.get("views"), d.get("likes"),
                 _dist(lat, lng, loc), hay, price=d.get("price", ""), type=d["type"], modes=d.get("modes", []), comments=d.get("comments", 0),
-                by=d.get("by"), business=d.get("business"), like_kind="listing", _owner_id=d["owner"])
+                by=d.get("by"), business=d.get("business"), like_kind="listing", _owner_id=d["owner"], docs_n=len(d.get("photos") or []))
         # listings with no location of their own use the seller's: business coordinates, else the person's base
         need = [it for it in items if it["kind"] == "listing" and it["distance_km"] is None and lat is not None]
         if need:
