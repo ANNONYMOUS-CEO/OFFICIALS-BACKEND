@@ -67,3 +67,16 @@ ok("company card has cover, logo avatar and verified", "/img/c/acme/cover" in cs
 ok("company pictures are served; private company has none", c.get("/img/c/acme/cover?w=200").status_code == 200 and c.get("/img/c/hid/logo").status_code == 404)
 ok("company gallery", [i["title"] for i in c.get("/c/acme/gallery").json()["items"]] == ["Cover", "Acme Ltd logo"] and c.get("/c/hid/gallery").status_code == 404)
 ok("company search by industry word", len(c.get("/discover?mode=company&q=engineering").json()["items"]) == 1 and c.get("/discover?mode=company&q=zebra").json()["items"] == [])
+# ---- fallback pictures: service listings without photos, company projects ----
+bola = run(main.db.users.find_one({"username": "bola"}))["_id"]
+run(main.db.portfolio.insert_one({"user": bola, "title": "Brochure", "images": [jpeg(500, 400)], "public": True, "created": main.datetime.now(main.timezone.utc)}))
+run(main.db.listings.insert_one({"owner": bola, "type": "service", "title": "Printing jobs", "price": "", "description": "d", "category": "Printing", "photos": [], "status": "active", "modes": [], "created": main.datetime.now(main.timezone.utc), "views": 0, "likes": 0, "city": "Abuja", "state": "FCT"}))
+ls = [x for x in c.get("/discover?mode=service").json()["items"] if x["kind"] == "listing" and x["title"] == "Printing jobs"][0]
+ok("a service with no photo shows the seller's portfolio picture", "/img/pf/" in ls["image"] and ls["docs_n"] == 1)
+pid = ls["image"].split("/img/pf/")[1].split("/")[0]
+ok("portfolio picture is served and resized", c.get(f"/img/pf/{pid}/0?w=200").status_code == 200 and c.get(f"/img/pf/{pid}/3").status_code == 404)
+run(main.db.companies.update_one({"profile.slug": "acme"}, {"$set": {"profile.cover": None, "profile.projects": [{"title": "Tower", "client": "X", "year": "2024", "text": "", "photo": jpeg(500, 300)}]}}))
+co = c.get("/discover?mode=company").json()["items"][0]
+ok("company with no cover shows a finished project picture", "/img/cp/acme/0" in co["image"] and co["docs_n"] == 2)
+ok("project picture served; gallery lists it", c.get("/img/cp/acme/0?w=100").status_code == 200 and [i["title"] for i in c.get("/c/acme/gallery").json()["items"]] == ["Tower", "Acme Ltd logo"])
+ok("public company page links project pictures, no raw data", c.get("/c/acme").json()["projects"][0]["photo"] == "/img/cp/acme/0")

@@ -140,7 +140,7 @@ COLORS = [(15, 107, 86), (201, 154, 46), (60, 90, 160), (160, 60, 90), (90, 60, 
 
 def build():
     """Returns {collection: [documents]} without touching any database."""
-    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments", "jobs", "user_docs")}
+    out = {k: [] for k in ("users", "businesses", "listings", "companies", "cv_files", "listing_comments", "jobs", "user_docs", "portfolio")}
     hashed = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt())
     ids = {}
     for i, (u, name, kind, head, skills, city, bio, cv, jobs) in enumerate(PEOPLE):
@@ -164,6 +164,11 @@ def build():
             if i % 2 == 0:
                 out["user_docs"].append({"_id": ObjectId(), "seed": TAG, "owner": uid, "kind": "certificate", "title": "Certificate", "created": datetime.now(timezone.utc),
                                          "image": cvimage.render_certificate(name)})
+    for u, titles in (("tundefix", ("Bathroom pipe fitting", "Kitchen water heater")), ("musamech", ("Engine rebuild", "Brake service")), ("adaobi", ("Restaurant brand identity", "Startup logo set")),
+                      ("ibrahimdev", ("Delivery tracking app",)), ("teachjoy", ("Home tutoring plan",))):
+        for k, t in enumerate(titles):
+            out["portfolio"].append({"_id": ObjectId(), "seed": TAG, "user": ids[u], "title": t, "text": "A recent job.", "year": "2025", "link": "", "public": True,
+                                     "images": [picture(t, COLORS[(len(t) + k) % len(COLORS)])], "created": NOW - timedelta(days=k + 1)})
     biz = [  # slug, owner, name, category, offer, modes, city, text, items
         ("mama-funke-foods", "mamafoods", "Mama Funke Foods", "Foodstuff", "products", [], "Lagos", "Rice, beans, garri and more, delivered across Lagos.", ["Rice 50kg", "Beans 25kg", "Garri 10kg"]),
         ("techhub-abuja", "techhubng", "TechHub Abuja", "Electronics", "products", [], "Abuja", "Phones, laptops and accessories with warranty.", ["Laptop", "Phone", "Charger"]),
@@ -207,7 +212,8 @@ def build():
     def co_profile(slug, tagline, industry, city, size, founded):
         st = CITIES[city][0]
         return {"slug": slug, "public": True, "tagline": tagline, "about": tagline + ". A test company on Officials.", "industry": industry, "city": city, "state": st,
-                "size": size, "founded": founded, "logo": avatar(slug[:2].upper(), COLORS[len(slug) % len(COLORS)]), "cover": picture(slug.replace("-", " ").title(), COLORS[(len(slug) + 2) % len(COLORS)])}
+                "size": size, "founded": founded, "logo": avatar(slug[:2].upper(), COLORS[len(slug) % len(COLORS)]), "cover": picture(slug.replace("-", " ").title(), COLORS[(len(slug) + 2) % len(COLORS)]),
+                "projects": [{"title": t, "client": c, "year": "2024", "text": "Completed on time.", "photo": picture(t, COLORS[(len(slug) + k) % len(COLORS)])} for k, (t, c) in enumerate((("Head office fit-out", "First Bank"), ("Warehouse expansion", "Dangote")))]}
     for slug, name, owner, tag, ind, city, size, yr in (
             ("brightpath-logistics", "BrightPath Logistics Ltd", "techhubng", "Reliable delivery across northern Nigeria", "Logistics", "Kano", "11-50", "2016"),
             ("greenfield-agro", "Greenfield Agro Ltd", "mamafoods", "Farm produce from field to market", "Agriculture", "Kaduna", "51-200", "2012")):
@@ -258,6 +264,12 @@ def refresh_photos(db):
         db.listings.update_one({"title": l["title"], "seed": TAG}, {"$set": {"photos": l["photos"]}})
     for b in docs["businesses"]:
         db.businesses.update_one({"slug": b["slug"], "seed": TAG}, {"$set": {"items": b["items"]}})
+    real_u = {u["username"]: u["_id"] for u in db.users.find({"seed": TAG}, {"username": 1})}
+    fresh = {u["_id"]: u["username"] for u in docs["users"]}
+    for p in docs.get("portfolio", []):
+        row = real_u.get(fresh.get(p["user"]))
+        if row and not db.portfolio.count_documents({"user": row, "title": p["title"], "seed": TAG}):
+            db.portfolio.insert_one({**p, "user": row})
     for c in docs["companies"]:
         if not db.companies.count_documents({"name": c["name"], "seed": TAG}):
             real = {u["username"]: u["_id"] for u in db.users.find({"seed": TAG}, {"username": 1})}

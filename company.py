@@ -70,6 +70,15 @@ class Project(BaseModel):
     client: str = Field("", max_length=120)
     year: str = Field("", max_length=4)
     text: str = Field("", max_length=600)
+    photo: str | None = Field(None, max_length=130_000)
+
+    @field_validator("photo")
+    @classmethod
+    def _photo(cls, v):
+        if not v or v.startswith("https://"):
+            return v
+        M.real_image(v, M.JPEG, b"\xff\xd8\xff", "JPEG")
+        return v
 
 
 class Leader(BaseModel):
@@ -229,6 +238,9 @@ async def save_profile(cid: str, data: Profile, user=Depends(M.current_user)):
     for k in ("logo", "cover"):
         if fields[k]:
             fields[k] = await M.store_image(fields[k], f"officials/companies/{cid}/{k}")
+    for i, pr in enumerate(fields.get("projects") or []):
+        if pr.get("photo"):
+            pr["photo"] = await M.store_image(pr["photo"], f"officials/companies/{cid}/p{i}")
     await M.db.companies.update_one({"_id": c["_id"]}, {"$set": {"profile": fields}})
     return {"ok": True, "logo": fields["logo"], "cover": fields["cover"]}
 
@@ -329,8 +341,11 @@ async def public_company(slug: str):
         d.pop("days_left", None)
     b = await M.db.brands.find_one({"space": f"company:{c['_id']}"}) or {}
     look = {"primary": b.get("primary") or "#0f6b56", "secondary": b.get("secondary") or "#c99a2e", "font": b.get("font") or "DM Sans"}
-    return {**_public_card(c), "look": look, **{k: p.get(k) for k in ("about", "mission", "vision", "founded", "size", "rc_number", "address", "phone", "email", "website",
+    out = {**_public_card(c), "look": look, **{k: p.get(k) for k in ("about", "mission", "vision", "founded", "size", "rc_number", "address", "phone", "email", "website",
                                                           "leaders", "services", "projects", "awards", "clients", "cover")}, "documents": docs}
+    out["projects"] = [{**pr, "photo": (pr["photo"] if str(pr["photo"]).startswith("https://") else f"/img/cp/{slug.lower()}/{n}") if pr.get("photo") else None}
+                       for n, pr in enumerate(out["projects"] or [])]
+    return out
 
 
 @router.get("/c/{slug}/docs/{did}")

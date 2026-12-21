@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 import main as M
-from showcase import biz_cover, company_images
+from showcase import biz_cover, company_images, seller_pictures
 
 router = APIRouter()
 PDF = "data:application/pdf;base64,"
@@ -528,7 +528,7 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service|compan
             add("company", p["slug"], f"c:{c['_id']}", c["name"], p.get("industry", ""), p.get("tagline") or p.get("about", ""), place,
                 cover, c["_id"].generation_time, c.get("views"), c.get("likes"), None, " ".join([c["name"], p.get("industry", ""), p.get("tagline", ""), place]),
                 verified=bool(c.get("verified")), like_kind="company", avatar=logo, has_cover=bool(cover),
-                docs_n=(1 if p.get("cover") else 0) + (1 if p.get("logo") else 0), size=p.get("size", ""), founded=p.get("founded", ""))
+                docs_n=(1 if p.get("cover") else 0) + (1 if p.get("logo") else 0) + sum(1 for pr in (p.get("projects") or []) if pr.get("photo")), size=p.get("size", ""), founded=p.get("founded", ""))
     else:
         want_service = mode == "service"
         # business pages
@@ -565,15 +565,17 @@ async def discover(mode: str = Query("cv", pattern="^(cv|business|service|compan
             lands.append(_any([city.strip().lower()], ["city", "state"]))
         if service_mode and want_service:
             lands.append({"modes": service_mode})
-        async for d in M.db.listings.find({"$and": lands}).sort("_id", -1).limit(300):
+        found = [d async for d in M.db.listings.find({"$and": lands}).sort("_id", -1).limit(300)]
+        fallback = await seller_pictures(found)
+        for d in found:
             cats[d.get("category", "")] = cats.get(d.get("category", ""), 0) + 1
             loc = d.get("location")
             place = ", ".join(x for x in (d.get("city"), d.get("state")) if x)
             hay = " ".join([d["title"], d.get("description", ""), d.get("category", ""), place])
             add("listing", str(d["_id"]), f"{'b:' + d['business'] if d.get('business') else 'u:' + str(d['owner'])}", d["title"], d.get("category", ""),
-                d.get("description", ""), place, (f"/img/l/{d['_id']}/0" if d.get("photos") else None), d["created"], d.get("views"), d.get("likes"),
+                d.get("description", ""), place, (f"/img/l/{d['_id']}/0" if d.get("photos") else fallback.get(str(d["_id"]))), d["created"], d.get("views"), d.get("likes"),
                 _dist(lat, lng, loc), hay, price=d.get("price", ""), type=d["type"], modes=d.get("modes", []), comments=d.get("comments", 0),
-                by=d.get("by"), business=d.get("business"), like_kind="listing", _owner_id=d["owner"], docs_n=len(d.get("photos") or []))
+                by=d.get("by"), business=d.get("business"), like_kind="listing", _owner_id=d["owner"], docs_n=len(d.get("photos") or []) or (1 if fallback.get(str(d["_id"])) else 0))
         # listings with no location of their own use the seller's: business coordinates, else the person's base
         need = [it for it in items if it["kind"] == "listing" and it["distance_km"] is None and lat is not None]
         if need:
