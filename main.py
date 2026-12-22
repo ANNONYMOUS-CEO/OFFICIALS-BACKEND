@@ -2284,6 +2284,8 @@ app.include_router(showcase_router)
 # ---------- Documents as pictures (code in docs.py) ----------
 from docs import router as docs_router  # noqa: E402
 app.include_router(docs_router)
+from aiwrite import router as aiwrite_router  # noqa: E402
+app.include_router(aiwrite_router)
 
 
 # ---------- Enquiries from visitors without an account (code in enquiries.py) ----------
