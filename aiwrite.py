@@ -1,6 +1,6 @@
-"""Restructure: a person types rough words, and the Claude model sets them out properly (letter, CV, memo, report…).
+"""Restructure: a person types rough words, and the Gemini model (free tier, same way CARSTRIMS uses it) sets them out properly (letter, CV, memo, report…).
 It only re-arranges and polishes what the person wrote. It must not invent facts. Missing details stay as [brackets].
-Needs ANTHROPIC_API_KEY on the server. Without it the endpoint says so politely. Each person has a daily allowance."""
+Needs GEMINI_API_KEY on the server (a free key from Google AI Studio). Without it the endpoint says so politely. Each person has a daily allowance."""
 import json
 import os
 import re
@@ -14,7 +14,7 @@ import main as M
 
 router = APIRouter()
 DAILY = int(os.getenv("AI_DAILY_LIMIT", "30"))
-MODEL = os.getenv("AI_MODEL", "claude-haiku-5-5")
+MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")  # change on Render with AI_MODEL if Google retires this name
 KINDS = ("auto", "letter", "application", "cv", "report", "memo", "minutes", "receipt", "other")
 
 SYSTEM = """You are the "Restructure" helper inside a document-typing app used mainly in Nigeria. A person gives you rough, possibly badly written notes. Set them out as a properly structured, polished document in clear, formal British/Nigerian English.
@@ -48,17 +48,26 @@ class NoKey(Exception):
 
 
 async def _call_model(system: str, user: str) -> str:
-    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
         raise NoKey()
-    async with httpx.AsyncClient(timeout=60) as cx:
-        r = await cx.post("https://api.anthropic.com/v1/messages",
-                          headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                          json={"model": MODEL, "max_tokens": 2500, "system": system, "messages": [{"role": "user", "content": user}]})
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            r = await cx.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
+                              json={"system_instruction": {"parts": [{"text": system}]}, "contents": [{"parts": [{"text": user}]}],
+                                    "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}})
+    except httpx.HTTPError:
+        raise HTTPException(502, "The helper could not be reached just now. Try again in a minute.")
+    if r.status_code == 429:
+        raise HTTPException(503, "The free helper is busy right now. Try again in a minute.")
     if r.status_code != 200:
-        raise HTTPException(502, "The restructure helper could not answer just now. Try again in a minute.")
-    parts = r.json().get("content") or []
-    return "".join(p.get("text", "") for p in parts if p.get("type") == "text").strip()
+        raise HTTPException(502, "The helper could not answer just now. Try again in a minute.")
+    try:
+        parts = r.json()["candidates"][0]["content"]["parts"]
+    except Exception:
+        raise HTTPException(502, "The helper gave an empty answer. Try again.")
+    return "".join(p.get("text", "") for p in parts).strip()
 
 
 class In(BaseModel):

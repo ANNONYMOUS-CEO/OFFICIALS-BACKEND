@@ -1,6 +1,6 @@
 import os, sys, asyncio
 os.environ.update(SECRET_KEY="t"*32, MONGODB_URL="mongodb://x", FRONTEND_URL="https://s.example.com")
-os.environ.pop("ANTHROPIC_API_KEY", None)
+os.environ.pop("GEMINI_API_KEY", None); os.environ.pop("ANTHROPIC_API_KEY", None)
 import mongomock_motor, motor.motor_asyncio as m
 m.AsyncIOMotorClient = mongomock_motor.AsyncMongoMockClient
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -47,3 +47,28 @@ ok("renamed", c.put("/me/doc-templates/" + t.json()["id"], json={"name": "Visit 
 ok("a template needs at least one section", c.post("/me/doc-templates", json={"name": "x", "sections": []}, headers=A).status_code == 422)
 ok("deleted", c.delete("/me/doc-templates/" + t.json()["id"], headers=A).status_code == 200 and c.get("/me/doc-templates", headers=A).json()["items"] == [])
 print("ALL PASS 2")
+
+# ---- the real call shape (Gemini), with the network faked ----
+import importlib, httpx
+importlib.reload(aiwrite); main.app.include_router  # keep module
+sent = {}
+class FakeResp:
+    def __init__(s, code, js): s.status_code, s._js = code, js
+    def json(s): return s._js
+class FakeClient:
+    def __init__(s, *a, **k): pass
+    async def __aenter__(s): return s
+    async def __aexit__(s, *a): return False
+    async def post(s, url, headers=None, json=None): sent.update(url=url, headers=headers, body=json); return FakeResp(sent.get("code", 200), {"candidates": [{"content": {"parts": [{"text": "Dear Sir"}]}}]})
+aiwrite.httpx.AsyncClient = FakeClient
+os.environ["GEMINI_API_KEY"] = "test-key-not-real"
+out = asyncio.get_event_loop().run_until_complete(aiwrite._call_model("sys", "usr"))
+ok("Gemini answer text is read", out == "Dear Sir")
+ok("it calls Gemini generateContent with the key in a header, not in the web address", "generativelanguage.googleapis.com" in sent["url"] and "generateContent" in sent["url"] and "test-key" not in sent["url"] and sent["headers"]["x-goog-api-key"] == "test-key-not-real")
+ok("the system rules and the notes are sent", sent["body"]["system_instruction"]["parts"][0]["text"] == "sys" and sent["body"]["contents"][0]["parts"][0]["text"] == "usr")
+sent["code"] = 429
+try:
+    asyncio.get_event_loop().run_until_complete(aiwrite._call_model("a", "b")); ok("busy is reported", False)
+except Exception as e:
+    ok("a Google 'too many requests' becomes a polite busy message", "busy" in str(getattr(e, "detail", "")))
+print("ALL PASS 3")
