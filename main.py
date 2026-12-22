@@ -1531,6 +1531,53 @@ async def start_conversation(data: NewConversation, user=Depends(current_user)):
     return {"id": str(conv["_id"])}
 
 
+@app.get("/people/search")
+async def people_search(q: str = Query(..., min_length=1, max_length=60), user=Depends(current_user)):
+    """Anyone on the app, found by name, username, business or company name (like CARSTRIMS search-users).
+    Only public things are returned: no email, no phone."""
+    rx = {"$regex": re.escape(q.strip().lstrip("@")), "$options": "i"}
+    me = user["_id"]
+    found = {}
+
+    def add(u, about=""):
+        key = u["_id"]
+        if key == me or u.get("hidden"):
+            return
+        row = found.setdefault(key, {"username": u["username"], "name": display_name(u),
+                                     "kind": u.get("account_type", "individual"),
+                                     "photo": u.get("photo"), "verified": bool(u.get("verified")), "about": []})
+        if about and about not in row["about"]:
+            row["about"].append(about)
+
+    async for u in db.users.find({"$or": [{"username": rx}, {"profile.full_name": rx}, {"profile.headline": rx}]}).limit(20):
+        add(u, (u.get("profile") or {}).get("headline", ""))
+    async for b in db.businesses.find({"name": rx, "hidden": {"$ne": True}}, {"owner": 1, "name": 1}).limit(15):
+        owner = await db.users.find_one({"_id": b["owner"]})
+        if owner:
+            add(owner, f"Business: {b['name']}")
+    async for c in db.companies.find({"name": rx}, {"owner": 1, "name": 1}).limit(15):
+        owner = await db.users.find_one({"_id": c["owner"]})
+        if owner:
+            add(owner, f"Company: {c['name']}")
+    return list(found.values())[:25]
+
+
+class OpenChat(BaseModel):
+    username: str = Field(pattern=r"^[a-z0-9_]{3,30}$")
+
+
+@app.post("/conversations/open")
+async def open_conversation(data: OpenChat, user=Depends(current_user)):
+    """Open (or find) a chat with anyone, without a first message, so they can just start typing."""
+    partner = await db.users.find_one({"username": data.username, "hidden": {"$ne": True}})
+    if not partner:
+        raise HTTPException(404, "No one has that username")
+    if partner["_id"] == user["_id"]:
+        raise HTTPException(422, "You cannot message yourself")
+    conv = await get_or_create_conversation(user, partner)
+    return {"id": str(conv["_id"])}
+
+
 @app.post("/b/{slug}/message")
 async def message_business(slug: str, data: MessageIn, user=Depends(current_user)):
     biz = await db.businesses.find_one({"slug": slug}, {"owner": 1, "name": 1})
