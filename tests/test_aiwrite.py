@@ -114,3 +114,25 @@ try:
 except Exception as e:
     d = str(getattr(e, "detail", "")); ok("a rejected key gives a clear message with the code, never the key", "GEMINI_API_KEY" in d and "403" in d and "test-key-not-real" not in d)
 print("ALL PASS 4")
+
+# ---- a busy model (503) is skipped quickly and the next one answers ----
+calls2 = []
+class FakeClient4(FakeClient):
+    async def post(s, url, headers=None, json=None):
+        calls2.append(url)
+        if "gemini-2.5-flash:" in url: return FakeResp2(503, {}, "The model is overloaded")
+        return FakeResp2(200, {"candidates": [{"content": {"parts": [{"text": "Answered by another model"}]}}]})
+aiwrite.httpx.AsyncClient = FakeClient4
+import time; t0 = time.time(); out = asyncio.get_event_loop().run_until_complete(aiwrite._call_model("a", "b"))
+ok("a busy model is skipped at once and another answers (no long wait)", out == "Answered by another model" and time.time() - t0 < 2 and len(calls2) == 2)
+class FakeClient5(FakeClient):
+    async def post(s, url, headers=None, json=None): return FakeResp2(503, {}, "overloaded")
+aiwrite.httpx.AsyncClient = FakeClient5
+_sl = asyncio.sleep
+async def _fast(x): return None
+aiwrite.asyncio.sleep = _fast
+try:
+    asyncio.get_event_loop().run_until_complete(aiwrite._call_model("a", "b")); ok("all busy reported", False)
+except Exception as e:
+    ok("when every model is busy the message says so plainly", "very busy" in str(getattr(e, "detail", "")))
+print("ALL PASS 5")
