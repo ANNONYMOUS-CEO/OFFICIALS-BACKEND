@@ -74,12 +74,15 @@ def _models() -> list[str]:
     return seen
 
 
-async def _gemini(system: str, user: str, key: str, _retry: bool = True) -> str:
+async def _gemini(system: str, user: str, key: str, _retry: bool = True, images: list | None = None, max_out: int = 3000, as_json: bool = False) -> str:
     """Tries the chosen model, then others (each has its own room on Google's side, so a busy one is skipped quickly).
     Google retires model names too. The key is never logged."""
     last = 0
-    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"parts": [{"text": user}]}],
-            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}}
+    parts_in = [{"inline_data": {"mime_type": m, "data": d}} for m, d in (images or [])] + [{"text": user}]
+    gen = {"temperature": 0.3 if not images else 0.1, "maxOutputTokens": max_out}
+    if as_json:
+        gen["responseMimeType"] = "application/json"
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"parts": parts_in}], "generationConfig": gen}
     t0 = asyncio.get_event_loop().time()
     for rnd in (0, 1):
         for model in _models():
@@ -261,3 +264,57 @@ async def delete_template(tid: str, user=Depends(M.current_user)):
     if not r.deleted_count:
         raise HTTPException(404, "Template not found")
     return {"ok": True}
+
+
+# ---- reading a scanned page back into text, headings, lists and tables ----
+TRANSCRIBE_SYSTEM = """You read a photo or scan of a page and write down exactly what is on it. Do not summarise, do not add anything, do not correct the writer's facts. Keep the order of the page. Read handwriting as well as you can. If a word cannot be read, write [unclear].
+Reply with ONLY JSON: {"title": "short title or empty", "blocks": [ ... ]} where each block is one of:
+{"t":"h","text":"a heading"}  {"t":"p","text":"a paragraph or line of text"}  {"t":"li","items":["list item","list item"]}  {"t":"table","rows":[["header","header"],["cell","cell"]]}
+Use a table block whenever the page has a table, a form with columns, an invoice with items, a price list or a register. Every row of a table has the same number of cells. Keep numbers, dates, phone numbers and names exactly as written."""
+DAILY_PAGES = int(os.getenv("AI_DAILY_PAGES", "60"))
+
+
+class ReadIn(BaseModel):
+    image: str = Field(min_length=100, max_length=3_500_000)
+    out_lang: str = Field("Same as I speak", max_length=30)
+
+
+@router.post("/docs/transcribe")
+async def transcribe(body: ReadIn, user=Depends(M.current_user)):
+    m = re.match(r"^data:(image/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)$", body.image)
+    if not m:
+        raise HTTPException(422, "Send the page as a JPEG or PNG picture")
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row = await M.db.ai_usage.find_one({"user": user["_id"], "day": day})
+    if row and row.get("pages", 0) >= DAILY_PAGES:
+        raise HTTPException(429, f"You have read {DAILY_PAGES} pages today. It comes back tomorrow.")
+    gk = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gk:
+        raise HTTPException(503, "The page reader is not switched on yet. The offline reader can still be used.")
+    lang = body.out_lang if not body.out_lang.lower().startswith("same") else ""
+    extra = f"\nWrite the text in {re.sub(r'[^A-Za-z ]', '', lang)} (translate it) ." if lang else "\nKeep the language of the page."
+    out = await _gemini(TRANSCRIBE_SYSTEM, "Read this page." + extra, gk, images=[(m.group(1), re.sub(r"\s", "", m.group(2)))], max_out=6000, as_json=True)
+    try:
+        data = json.loads(re.sub(r"^```[a-z]*\n?|\n?```$", "", out.strip()).strip())
+        blocks = []
+        for b in (data.get("blocks") or [])[:300]:
+            t = b.get("t")
+            if t in ("h", "p") and str(b.get("text", "")).strip():
+                blocks.append({"t": t, "text": str(b["text"]).strip()[:4000]})
+            elif t == "li":
+                items = [str(i).strip()[:500] for i in (b.get("items") or []) if str(i).strip()][:100]
+                if items:
+                    blocks.append({"t": "li", "items": items})
+            elif t == "table":
+                rows = [[str(c)[:300] for c in r][:30] for r in (b.get("rows") or []) if isinstance(r, list)][:200]
+                if rows:
+                    w = max(len(r) for r in rows)
+                    blocks.append({"t": "table", "rows": [r + [""] * (w - len(r)) for r in rows]})
+        title = str(data.get("title", "")).strip()[:100]
+    except Exception:
+        # the helper answered in plain text: keep it as paragraphs
+        blocks = [{"t": "p", "text": ln.strip()} for ln in out.splitlines() if ln.strip()][:300]; title = ""
+    if not blocks:
+        return {"title": "", "blocks": [], "empty": True}
+    await M.db.ai_usage.update_one({"user": user["_id"], "day": day}, {"$inc": {"pages": 1}}, upsert=True)
+    return {"title": title, "blocks": blocks, "left_today": max(0, DAILY_PAGES - (row.get("pages", 0) if row else 0) - 1)}
