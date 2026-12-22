@@ -47,10 +47,25 @@ class NoKey(Exception):
     pass
 
 
-async def _call_model(system: str, user: str) -> str:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise NoKey()
+async def _claude(system: str, user: str, key: str) -> str:
+    """Optional paid first choice. Used only when ANTHROPIC_API_KEY is set."""
+    try:
+        async with httpx.AsyncClient(timeout=60) as cx:
+            r = await cx.post("https://api.anthropic.com/v1/messages",
+                              headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                              json={"model": os.getenv("CLAUDE_MODEL", "claude-haiku-5-5"), "max_tokens": 3000, "temperature": 0.3,
+                                    "system": system, "messages": [{"role": "user", "content": user}]})
+    except httpx.HTTPError:
+        raise RuntimeError("unreachable")
+    if r.status_code != 200:
+        raise RuntimeError(f"status {r.status_code}")  # no credit left, busy, etc: caller falls back
+    try:
+        return "".join(p.get("text", "") for p in r.json()["content"]).strip()
+    except Exception:
+        raise RuntimeError("empty")
+
+
+async def _gemini(system: str, user: str, key: str) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     try:
         async with httpx.AsyncClient(timeout=60) as cx:
@@ -68,6 +83,22 @@ async def _call_model(system: str, user: str) -> str:
     except Exception:
         raise HTTPException(502, "The helper gave an empty answer. Try again.")
     return "".join(p.get("text", "") for p in parts).strip()
+
+
+async def _call_model(system: str, user: str) -> str:
+    """Claude first if a key is set (when it fails or the credit runs out, quietly use Gemini free)."""
+    ck = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    gk = os.getenv("GEMINI_API_KEY", "").strip()
+    if ck:
+        try:
+            out = await _claude(system, user, ck)
+            if out:
+                return out
+        except RuntimeError:
+            pass
+    if not gk:
+        raise NoKey()
+    return await _gemini(system, user, gk)
 
 
 class In(BaseModel):

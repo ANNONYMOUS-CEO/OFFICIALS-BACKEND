@@ -72,3 +72,23 @@ try:
 except Exception as e:
     ok("a Google 'too many requests' becomes a polite busy message", "busy" in str(getattr(e, "detail", "")))
 print("ALL PASS 3")
+
+
+def test_claude_first_then_gemini_fallback(monkeypatch):
+    import asyncio, aiwrite
+    calls = []
+    async def fake_claude(s, u, k):
+        calls.append("claude"); raise RuntimeError("status 402")
+    async def fake_gemini(s, u, k):
+        calls.append("gemini"); return "ok from gemini"
+    monkeypatch.setattr(aiwrite, "_claude", fake_claude); monkeypatch.setattr(aiwrite, "_gemini", fake_gemini)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x"); monkeypatch.setenv("GEMINI_API_KEY", "y")
+    assert asyncio.run(aiwrite._call_model("s", "u")) == "ok from gemini" and calls == ["claude", "gemini"]
+    calls.clear()
+    async def good_claude(s, u, k):
+        calls.append("claude"); return "ok from claude"
+    monkeypatch.setattr(aiwrite, "_claude", good_claude)
+    assert asyncio.run(aiwrite._call_model("s", "u")) == "ok from claude" and calls == ["claude"]
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    calls.clear()
+    assert asyncio.run(aiwrite._call_model("s", "u")) == "ok from gemini" and calls == ["gemini"]
