@@ -267,11 +267,57 @@ async def delete_template(tid: str, user=Depends(M.current_user)):
 
 
 # ---- reading a scanned page back into text, headings, lists and tables ----
-TRANSCRIBE_SYSTEM = """You read a photo or scan of a page and write down exactly what is on it. Do not summarise, do not add anything, do not correct the writer's facts. Keep the order of the page. Read handwriting as well as you can. If a word cannot be read, write [unclear].
-Reply with ONLY JSON: {"title": "short title or empty", "blocks": [ ... ]} where each block is one of:
-{"t":"h","text":"a heading"}  {"t":"p","text":"a paragraph or line of text"}  {"t":"li","items":["list item","list item"]}  {"t":"table","rows":[["header","header"],["cell","cell"]]}
-Use a table block whenever the page has a table, a form with columns, an invoice with items, a price list or a register. Every row of a table has the same number of cells. Keep numbers, dates, phone numbers and names exactly as written."""
+TRANSCRIBE_SYSTEM = """You turn a photo or scan of one page into an editable document that looks like the page. Write down exactly what is on it. Do not summarise, add, correct or reword anything. Keep the order of the page. Read handwriting as well as you can. If a word cannot be read, write [unclear].
+Reply with ONLY JSON: {"title": "short title or empty", "blocks": [ ... ]}. Every block is one of:
+{"t":"h","text":"...", "align":"left|center|right|justify", "size":"title|large|normal|small", "bold":true, "italic":false, "underline":false, "gap":"none|normal|big"}   (a heading or a line that is shown bigger or bold)
+{"t":"p", ... same fields ...}   (a paragraph or a short block of lines; use \n inside text where the page starts a new line, for example an address or a signature block)
+{"t":"li","items":["..."],"numbered":false}
+{"t":"table","rows":[["..."]],"header":true}
+{"t":"line"}   (a horizontal rule or a signature line)
+Rules for looking like the page: set align to what you see (letterhead and titles are often centre, date and reference often right, body text justify or left). size is "normal" for ordinary body text, which is most of the page; use "large" or "title" only for text that is clearly bigger, and "small" only for real small print. Never make normal text small. bold, italic and underline only where the page shows them. To bold or underline only some words inside a paragraph, give "runs": [{"text":"Dear ","bold":false},{"text":"Sir","bold":true}] instead of "text". gap is the space left after the block: "none" for lines that belong together, "normal" between paragraphs, "big" before a signature or a new section.
+Use a table block for any table, form with columns, invoice, price list or register; every row has the same number of cells; header is true when the first row is a heading row. Keep numbers, dates, phone numbers and names exactly as written."""
 DAILY_PAGES = int(os.getenv("AI_DAILY_PAGES", "60"))
+
+
+def _clean_blocks(data) -> list:
+    blocks = []
+    AL = ("left", "center", "right", "justify"); SZ = ("title", "large", "normal", "small"); GP = ("none", "normal", "big")
+    def style(b):
+        o = {"align": b.get("align") if b.get("align") in AL else "left", "size": b.get("size") if b.get("size") in SZ else "normal",
+             "gap": b.get("gap") if b.get("gap") in GP else "normal"}
+        for k in ("bold", "italic", "underline"):
+            if b.get(k) is True:
+                o[k] = True
+        return o
+    for b in (data.get("blocks") or [])[:300]:
+        if not isinstance(b, dict):
+            continue
+        t = b.get("t")
+        if t in ("h", "p"):
+            runs = []
+            for r in (b.get("runs") or [])[:80]:
+                if isinstance(r, dict) and str(r.get("text", "")) != "":
+                    runs.append({"text": str(r["text"])[:2000], **{k: True for k in ("bold", "italic", "underline") if r.get(k) is True}})
+            text = str(b.get("text", "")).strip()[:4000]
+            if runs or text:
+                blk = {"t": t, "text": text or "".join(r["text"] for r in runs), **style(b)}
+                if runs:
+                    blk["runs"] = runs
+                blocks.append(blk)
+        elif t == "li":
+            items = [str(i).strip()[:500] for i in (b.get("items") or []) if str(i).strip()][:100]
+            if items:
+                blocks.append({"t": "li", "items": items, "numbered": b.get("numbered") is True})
+        elif t == "table":
+            rows = [[str(c)[:300] for c in r][:30] for r in (b.get("rows") or []) if isinstance(r, list)][:200]
+            if rows:
+                w = max(len(r) for r in rows)
+                blocks.append({"t": "table", "rows": [r + [""] * (w - len(r)) for r in rows], "header": b.get("header") is not False})
+        elif t == "line":
+            blocks.append({"t": "line"})
+        elif t == "pagebreak":
+            blocks.append({"t": "pagebreak"})
+    return blocks
 
 
 class ReadIn(BaseModel):
@@ -296,20 +342,7 @@ async def transcribe(body: ReadIn, user=Depends(M.current_user)):
     out = await _gemini(TRANSCRIBE_SYSTEM, "Read this page." + extra, gk, images=[(m.group(1), re.sub(r"\s", "", m.group(2)))], max_out=6000, as_json=True)
     try:
         data = json.loads(re.sub(r"^```[a-z]*\n?|\n?```$", "", out.strip()).strip())
-        blocks = []
-        for b in (data.get("blocks") or [])[:300]:
-            t = b.get("t")
-            if t in ("h", "p") and str(b.get("text", "")).strip():
-                blocks.append({"t": t, "text": str(b["text"]).strip()[:4000]})
-            elif t == "li":
-                items = [str(i).strip()[:500] for i in (b.get("items") or []) if str(i).strip()][:100]
-                if items:
-                    blocks.append({"t": "li", "items": items})
-            elif t == "table":
-                rows = [[str(c)[:300] for c in r][:30] for r in (b.get("rows") or []) if isinstance(r, list)][:200]
-                if rows:
-                    w = max(len(r) for r in rows)
-                    blocks.append({"t": "table", "rows": [r + [""] * (w - len(r)) for r in rows]})
+        blocks = _clean_blocks(data)
         title = str(data.get("title", "")).strip()[:100]
     except Exception:
         # the helper answered in plain text: keep it as paragraphs
@@ -318,3 +351,32 @@ async def transcribe(body: ReadIn, user=Depends(M.current_user)):
         return {"title": "", "blocks": [], "empty": True}
     await M.db.ai_usage.update_one({"user": user["_id"], "day": day}, {"$inc": {"pages": 1}}, upsert=True)
     return {"title": title, "blocks": blocks, "left_today": max(0, DAILY_PAGES - (row.get("pages", 0) if row else 0) - 1)}
+
+
+EDIT_SYSTEM = """You are given a document as JSON blocks (the same kind of blocks used for a scanned page) and an instruction from the owner of the document. Apply the instruction and change ONLY what it asks for. Keep every other block, every number, name, date, alignment, size and the order exactly as they are. Do not add commentary. If the instruction says to change a word or line, change that one place. If it asks to add something, add it where it fits. Reply with ONLY JSON: {"blocks": [ ...all the blocks, with the change made... ]} using the same block types and fields as the input. {"t":"pagebreak"} blocks mark where a new page starts: keep them exactly where they are."""
+
+
+class EditIn(BaseModel):
+    blocks: list = Field(max_length=300)
+    instruction: str = Field(min_length=2, max_length=600)
+
+
+@router.post("/docs/edit-scan")
+async def edit_scan(body: EditIn, user=Depends(M.current_user)):
+    day, row = await _spend(user)
+    gk = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gk:
+        raise HTTPException(503, "The helper is not switched on yet.")
+    clean = _clean_blocks({"blocks": body.blocks})
+    if not clean:
+        raise HTTPException(422, "There is nothing to change yet. Read a page first.")
+    prompt = "DOCUMENT:\n" + json.dumps({"blocks": clean}, ensure_ascii=False)[:60000] + "\n\nINSTRUCTION:\n" + body.instruction.strip()
+    out = await _gemini(EDIT_SYSTEM, prompt, gk, max_out=8000, as_json=True)
+    try:
+        new = _clean_blocks(json.loads(re.sub(r"^```[a-z]*\n?|\n?```$", "", out.strip()).strip()))
+    except Exception:
+        new = []
+    if not new:
+        raise HTTPException(502, "The helper's answer could not be used. Say it a little differently and try again.")
+    await M.db.ai_usage.update_one({"user": user["_id"], "day": day}, {"$inc": {"n": 1}}, upsert=True)
+    return {"blocks": new}
