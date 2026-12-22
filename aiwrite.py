@@ -2,6 +2,7 @@
 It only re-arranges and polishes what the person wrote. It must not invent facts. Missing details stay as [brackets].
 Needs GEMINI_API_KEY on the server (a free key from Google AI Studio). Without it the endpoint says so politely. Each person has a daily allowance."""
 import json
+import asyncio
 import os
 import re
 from datetime import datetime, timezone
@@ -65,7 +66,7 @@ async def _claude(system: str, user: str, key: str) -> str:
         raise RuntimeError("empty")
 
 
-async def _gemini(system: str, user: str, key: str) -> str:
+async def _gemini(system: str, user: str, key: str, _retry: bool = True) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     try:
         async with httpx.AsyncClient(timeout=60) as cx:
@@ -74,6 +75,9 @@ async def _gemini(system: str, user: str, key: str) -> str:
                                     "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}})
     except httpx.HTTPError:
         raise HTTPException(502, "The helper could not be reached just now. Try again in a minute.")
+    if r.status_code in (429, 503) and _retry:
+        await asyncio.sleep(2.5)  # one quiet retry, so a short rush does not show as an error
+        return await _gemini(system, user, key, _retry=False)
     if r.status_code == 429:
         raise HTTPException(503, "The free helper is busy right now. Try again in a minute.")
     if r.status_code != 200:
