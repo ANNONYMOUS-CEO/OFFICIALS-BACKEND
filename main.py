@@ -16,7 +16,7 @@ from pymongo.errors import DuplicateKeyError
 
 load_dotenv()  # local runs read backend/.env; hosts like Render set real variables, which win
 SECRET = os.environ["SECRET_KEY"]
-db = AsyncIOMotorClient(os.environ["MONGODB_URL"])[os.getenv("DB_NAME", "officials")]
+db = AsyncIOMotorClient(os.environ["MONGODB_URL"], tz_aware=True)[os.getenv("DB_NAME", "officials")]
 app = FastAPI(title="Officials API")
 app.add_middleware(GZipMiddleware, minimum_size=800)  # smaller replies, faster on phones
 app.add_middleware(CORSMiddleware, allow_origins=[u.strip().rstrip("/") for u in os.environ["FRONTEND_URL"].split(",") if u.strip()],
