@@ -27,3 +27,23 @@ c.post("/docs/restructure", json={"text": "second request here"}, headers=A)
 r = c.post("/docs/restructure", json={"text": "third request here"}, headers=A)
 ok("daily limit stops the third (429)", r.status_code == 429)
 print("ALL PASS")
+# ---- plan + templates ----
+aiwrite.DAILY = 30
+async def fakeplan(system, user): return '```json\n{"title":"Quit notice","sections":[{"label":"Landlord full name","hint":"Who owns the house","long":false},{"label":"Tenant full name","hint":"","long":false},{"label":"Reason for the notice","hint":"Why","long":true},{"label":"Date it takes effect","hint":"","long":false}]}\n```'
+aiwrite._call_model = fakeplan
+r = c.post("/docs/plan", json={"want": "a quit notice"}, headers=A)
+ok("plan returns a title and sections", r.status_code == 200 and r.json()["title"] == "Quit notice" and len(r.json()["sections"]) == 4 and r.json()["sections"][2]["long"] is True)
+async def badplan(system, user): return "sorry I cannot"
+aiwrite._call_model = badplan
+ok("unreadable plan is a polite 502", c.post("/docs/plan", json={"want": "a quit notice"}, headers=A).status_code == 502)
+ok("plan needs a sign-in", c.post("/docs/plan", json={"want": "a quit notice"}).status_code in (401, 403))
+t = c.post("/me/doc-templates", json={"name": "Site visit report", "sections": [{"label": "Site", "hint": "Where"}, {"label": "Findings", "long": True}]}, headers=A)
+ok("template saved", t.status_code == 200 and t.json()["name"] == "Site visit report")
+ok("template listed for its owner", [x["name"] for x in c.get("/me/doc-templates", headers=A).json()["items"]] == ["Site visit report"])
+r = c.post("/register", json={"email": "b@x.com", "username": "bola", "password": "password1", "full_name": "Bola Ade"}); B = {"Authorization": "Bearer " + r.json()["token"]}
+ok("another person does not see it", c.get("/me/doc-templates", headers=B).json()["items"] == [])
+ok("another person cannot delete it", c.delete("/me/doc-templates/" + t.json()["id"], headers=B).status_code == 404)
+ok("renamed", c.put("/me/doc-templates/" + t.json()["id"], json={"name": "Visit report", "sections": [{"label": "Site"}]}, headers=A).status_code == 200 and c.get("/me/doc-templates", headers=A).json()["items"][0]["name"] == "Visit report")
+ok("a template needs at least one section", c.post("/me/doc-templates", json={"name": "x", "sections": []}, headers=A).status_code == 422)
+ok("deleted", c.delete("/me/doc-templates/" + t.json()["id"], headers=A).status_code == 200 and c.get("/me/doc-templates", headers=A).json()["items"] == [])
+print("ALL PASS 2")

@@ -1,6 +1,7 @@
 """Restructure: a person types rough words, and the Claude model sets them out properly (letter, CV, memo, report…).
 It only re-arranges and polishes what the person wrote. It must not invent facts. Missing details stay as [brackets].
 Needs ANTHROPIC_API_KEY on the server. Without it the endpoint says so politely. Each person has a daily allowance."""
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -83,3 +84,100 @@ async def restructure(body: In, user=Depends(M.current_user)):
     await M.db.ai_usage.update_one({"user": user["_id"], "day": day}, {"$inc": {"n": 1}}, upsert=True)
     left = max(0, DAILY - (row.get("n", 0) if row else 0) - 1)
     return {"text": out, "left_today": left}
+
+
+PLAN_SYSTEM = """You help people set up a document they do not know how to structure. They tell you what they want to write. List the sections or details a proper version of that document needs, in the order they appear in the finished document (between 4 and 10 items).
+Each item is something the PERSON must supply or confirm, phrased as a short label (for example "Landlord's full name", "Reason for the notice", "Date the notice takes effect"). Add a short hint saying what to write, and long=true only for items that need a paragraph.
+Do not give legal advice and do not invent details. Reply with ONLY JSON, no other text: {"title": "...", "sections": [{"label": "...", "hint": "...", "long": false}]}"""
+
+
+class PlanIn(BaseModel):
+    want: str = Field(min_length=3, max_length=300)
+
+
+async def _spend(user):
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row = await M.db.ai_usage.find_one({"user": user["_id"], "day": day})
+    if row and row.get("n", 0) >= DAILY:
+        raise HTTPException(429, f"You have used today's {DAILY} helper requests. They come back tomorrow.")
+    return day, row
+
+
+@router.post("/docs/plan")
+async def plan(body: PlanIn, user=Depends(M.current_user)):
+    day, row = await _spend(user)
+    try:
+        out = await _call_model(PLAN_SYSTEM, "WHAT THEY WANT TO WRITE:\n<<<\n" + body.want.strip() + "\n>>>")
+    except NoKey:
+        raise HTTPException(503, "The guide is not switched on yet. Please try again later.")
+    try:
+        data = json.loads(re.sub(r"^```[a-z]*\n?|\n?```$", "", out.strip()).strip())
+        secs = []
+        for s in (data.get("sections") or [])[:12]:
+            label = str(s.get("label", "")).strip()[:80]
+            if label:
+                secs.append({"label": label, "hint": str(s.get("hint", "")).strip()[:160], "long": bool(s.get("long"))})
+        title = str(data.get("title", "")).strip()[:80] or body.want.strip()[:60]
+    except Exception:
+        raise HTTPException(502, "The guide gave an answer I could not read. Please try again.")
+    if len(secs) < 2:
+        raise HTTPException(502, "The guide could not find the sections. Try describing the document in a few more words.")
+    await M.db.ai_usage.update_one({"user": user["_id"], "day": day}, {"$inc": {"n": 1}}, upsert=True)
+    return {"title": title, "sections": secs}
+
+
+# ---- the person's own templates: a name and sections, saved to use again ----
+class SecIn(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    hint: str = Field("", max_length=160)
+    long: bool = False
+
+
+class TplIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    sections: list[SecIn] = Field(min_length=1, max_length=20)
+
+
+def _tpl(d):
+    return {"id": str(d["_id"]), "name": d["name"], "sections": d["sections"]}
+
+
+@router.get("/me/doc-templates")
+async def my_templates(user=Depends(M.current_user)):
+    return {"items": [_tpl(d) async for d in M.db.doc_templates.find({"owner": user["_id"]}).sort("_id", 1)]}
+
+
+@router.post("/me/doc-templates")
+async def save_template(body: TplIn, user=Depends(M.current_user)):
+    if await M.db.doc_templates.count_documents({"owner": user["_id"]}) >= 30:
+        raise HTTPException(409, "You can keep up to 30 templates. Delete one first.")
+    d = {"owner": user["_id"], "name": body.name.strip(), "sections": [s.model_dump() for s in body.sections]}
+    r = await M.db.doc_templates.insert_one(d)
+    d["_id"] = r.inserted_id
+    return _tpl(d)
+
+
+@router.put("/me/doc-templates/{tid}")
+async def update_template(tid: str, body: TplIn, user=Depends(M.current_user)):
+    from bson import ObjectId
+    try:
+        oid = ObjectId(tid)
+    except Exception:
+        raise HTTPException(404, "Template not found")
+    r = await M.db.doc_templates.update_one({"_id": oid, "owner": user["_id"]}, {"$set": {"name": body.name.strip(), "sections": [s.model_dump() for s in body.sections]}})
+    if not r.matched_count:
+        raise HTTPException(404, "Template not found")
+    return {"ok": True}
+
+
+@router.delete("/me/doc-templates/{tid}")
+async def delete_template(tid: str, user=Depends(M.current_user)):
+    from bson import ObjectId
+    try:
+        oid = ObjectId(tid)
+    except Exception:
+        raise HTTPException(404, "Template not found")
+    r = await M.db.doc_templates.delete_one({"_id": oid, "owner": user["_id"]})
+    if not r.deleted_count:
+        raise HTTPException(404, "Template not found")
+    return {"ok": True}
