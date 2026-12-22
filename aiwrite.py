@@ -131,10 +131,19 @@ async def _call_model(system: str, user: str) -> str:
     return await _gemini(system, user, gk)
 
 
+def _lang_line(lang: str) -> str:
+    """The notes may be spoken or written in any language (Hausa, Yoruba, Igbo, French...). The result comes out in the language asked for."""
+    l = re.sub(r"[^A-Za-z ]", "", lang or "").strip() or "English"
+    if l.lower().startswith("same"):
+        return "LANGUAGE: Write the result in the same language the notes are in.\n"
+    return f"LANGUAGE: The notes may be in any language (for example Hausa, Yoruba, Igbo, French or English). Understand them and write the whole result in {l}.\n"
+
+
 class In(BaseModel):
     text: str = Field(min_length=3, max_length=8000)
     kind: str = Field("auto", pattern="^(" + "|".join(KINDS) + ")$")
     hint: str = Field("", max_length=300)
+    out_lang: str = Field("English", max_length=30)
 
 
 @router.post("/docs/restructure")
@@ -143,7 +152,7 @@ async def restructure(body: In, user=Depends(M.current_user)):
     row = await M.db.ai_usage.find_one({"user": user["_id"], "day": day})
     if row and row.get("n", 0) >= DAILY:
         raise HTTPException(429, f"You have used today's {DAILY} restructures. They come back tomorrow.")
-    prompt = f"KIND: {body.kind}\n" + (f"WHO IT IS FOR / EXTRA: {body.hint.strip()}\n" if body.hint.strip() else "") + "\nNOTES:\n<<<\n" + body.text.strip() + "\n>>>"
+    prompt = _lang_line(body.out_lang) + f"KIND: {body.kind}\n" + (f"WHO IT IS FOR / EXTRA: {body.hint.strip()}\n" if body.hint.strip() else "") + "\nNOTES:\n<<<\n" + body.text.strip() + "\n>>>"
     try:
         out = await _call_model(SYSTEM, prompt)
     except NoKey:
@@ -163,6 +172,7 @@ Do not give legal advice and do not invent details. Reply with ONLY JSON, no oth
 
 class PlanIn(BaseModel):
     want: str = Field(min_length=3, max_length=300)
+    out_lang: str = Field("English", max_length=30)
 
 
 async def _spend(user):
@@ -177,7 +187,7 @@ async def _spend(user):
 async def plan(body: PlanIn, user=Depends(M.current_user)):
     day, row = await _spend(user)
     try:
-        out = await _call_model(PLAN_SYSTEM, "WHAT THEY WANT TO WRITE:\n<<<\n" + body.want.strip() + "\n>>>")
+        out = await _call_model(PLAN_SYSTEM, _lang_line(body.out_lang) + "WHAT THEY WANT TO WRITE:\n<<<\n" + body.want.strip() + "\n>>>")
     except NoKey:
         raise HTTPException(503, "The guide is not switched on yet. Please try again later.")
     try:
