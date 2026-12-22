@@ -66,27 +66,53 @@ async def _claude(system: str, user: str, key: str) -> str:
         raise RuntimeError("empty")
 
 
+def _models() -> list[str]:
+    seen: list[str] = []
+    for m in [os.getenv("AI_MODEL", "").strip(), "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash-lite"]:
+        if m and m not in seen:
+            seen.append(m)
+    return seen
+
+
 async def _gemini(system: str, user: str, key: str, _retry: bool = True) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    try:
-        async with httpx.AsyncClient(timeout=60) as cx:
-            r = await cx.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
-                              json={"system_instruction": {"parts": [{"text": system}]}, "contents": [{"parts": [{"text": user}]}],
-                                    "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}})
-    except httpx.HTTPError:
-        raise HTTPException(502, "The helper could not be reached just now. Try again in a minute.")
-    if r.status_code in (429, 503) and _retry:
-        await asyncio.sleep(2.5)  # one quiet retry, so a short rush does not show as an error
-        return await _gemini(system, user, key, _retry=False)
-    if r.status_code == 429:
-        raise HTTPException(503, "The free helper is busy right now. Try again in a minute.")
-    if r.status_code != 200:
-        raise HTTPException(502, "The helper could not answer just now. Try again in a minute.")
-    try:
-        parts = r.json()["candidates"][0]["content"]["parts"]
-    except Exception:
+    """Tries the chosen model, then others, because Google retires model names. The key is never logged."""
+    last = 0
+    for model in _models():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"parts": [{"text": user}]}],
+                "generationConfig": {"temperature": 0.3, "maxOutputTokens": 3000}}
+        for attempt in (0, 1):
+            try:
+                async with httpx.AsyncClient(timeout=60) as cx:
+                    r = await cx.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"}, json=body)
+            except httpx.HTTPError:
+                raise HTTPException(502, "The helper could not be reached just now. Try again in a minute.")
+            if r.status_code in (429, 503) and attempt == 0 and _retry:
+                await asyncio.sleep(2.5)  # one quiet retry, so a short rush does not show as an error
+                continue
+            break
+        last = r.status_code; txt = str(getattr(r, "text", "") or "")
+        if r.status_code != 200:
+            print(f"[aiwrite] gemini model={model} status={r.status_code} body={txt[:300]!r}")
+        if r.status_code in (400, 404) and "model" in txt.lower() and "key" not in txt.lower():
+            continue  # this model name is gone: try the next one
+        if r.status_code == 404:
+            continue
+        if r.status_code != 200:
+            break
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+        except Exception:
+            raise HTTPException(502, "The helper gave an empty answer. Try again.")
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if text:
+            return text
         raise HTTPException(502, "The helper gave an empty answer. Try again.")
-    return "".join(p.get("text", "") for p in parts).strip()
+    if last == 429:
+        raise HTTPException(503, "The free helper is busy right now. Try again in a minute.")
+    if last in (400, 401, 403):
+        raise HTTPException(502, f"The helper's key was not accepted (code {last}). The owner should check GEMINI_API_KEY on Render.")
+    raise HTTPException(502, f"The helper could not answer just now (code {last}). Try again in a minute.")
 
 
 async def _call_model(system: str, user: str) -> str:

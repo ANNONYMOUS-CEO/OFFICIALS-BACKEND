@@ -92,3 +92,25 @@ def test_claude_first_then_gemini_fallback(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     calls.clear()
     assert asyncio.run(aiwrite._call_model("s", "u")) == "ok from gemini" and calls == ["gemini"]
+
+# ---- a retired model name falls back to the next model; a bad key gives a clear message ----
+calls = []
+class FakeResp2:
+    def __init__(s, code, js, text=""): s.status_code, s._js, s.text = code, js, text
+    def json(s): return s._js
+class FakeClient2(FakeClient):
+    async def post(s, url, headers=None, json=None):
+        calls.append(url)
+        if "gemini-2.5-flash:" in url and "lite" not in url: return FakeResp2(404, {}, "models/gemini-2.5-flash is not found for API version v1beta")
+        return FakeResp2(200, {"candidates": [{"content": {"parts": [{"text": "From next model"}]}}]})
+aiwrite.httpx.AsyncClient = FakeClient2
+out = asyncio.get_event_loop().run_until_complete(aiwrite._call_model("a", "b"))
+ok("a retired model name moves on to the next model", out == "From next model" and len(calls) >= 2)
+class FakeClient3(FakeClient):
+    async def post(s, url, headers=None, json=None): return FakeResp2(403, {}, "API key not valid")
+aiwrite.httpx.AsyncClient = FakeClient3
+try:
+    asyncio.get_event_loop().run_until_complete(aiwrite._call_model("a", "b")); ok("bad key reported", False)
+except Exception as e:
+    d = str(getattr(e, "detail", "")); ok("a rejected key gives a clear message with the code, never the key", "GEMINI_API_KEY" in d and "403" in d and "test-key-not-real" not in d)
+print("ALL PASS 4")
